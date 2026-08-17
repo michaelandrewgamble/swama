@@ -86,6 +86,91 @@ final class CompletionsHandlerTests {
         #expect(payload?.messages.isEmpty == true)
     }
 
+    // MARK: - DRY Parameter Tests
+
+    private func createDRYCompletionRequest() -> Data {
+        let request: [String: Any] = [
+            "model": "test-model",
+            "messages": [
+                [
+                    "role": "user",
+                    "content": "Hello, world!"
+                ]
+            ],
+            "dry_multiplier": 0.8,
+            "dry_base": 1.5,
+            "dry_allowed_length": 3,
+            "dry_penalty_last_n": 1024,
+            "dry_sequence_breakers": ["\n", "."]
+        ]
+        return try! JSONSerialization.data(withJSONObject: request)
+    }
+
+    @Test func parseDRYParameters() throws {
+        let buffer = ByteBuffer(bytes: createDRYCompletionRequest())
+
+        let payload = try #require(CompletionsHandler.parsePayload(buffer))
+
+        #expect(payload.dry_multiplier == 0.8)
+        #expect(payload.dry_base == 1.5)
+        #expect(payload.dry_allowed_length == 3)
+        #expect(payload.dry_penalty_last_n == 1024)
+        #expect(payload.dry_sequence_breakers == ["\n", "."])
+    }
+
+    @Test func dryParametersMapFromRequest() throws {
+        let buffer = ByteBuffer(bytes: createDRYCompletionRequest())
+
+        let payload = try #require(CompletionsHandler.parsePayload(buffer))
+        let dry = try #require(CompletionsHandler.dryParameters(from: payload))
+
+        #expect(dry.multiplier == 0.8)
+        #expect(dry.base == 1.5)
+        #expect(dry.allowedLength == 3)
+        #expect(dry.penaltyLastN == 1024)
+        #expect(dry.sequenceBreakers == ["\n", "."])
+        #expect(dry.isEnabled)
+    }
+
+    @Test func dryMultiplierAloneUsesLlamaCppDefaults() throws {
+        let request: [String: Any] = [
+            "model": "test-model",
+            "messages": [["role": "user", "content": "Hi"]],
+            "dry_multiplier": 0.8
+        ]
+        let buffer = ByteBuffer(bytes: try JSONSerialization.data(withJSONObject: request))
+
+        let payload = try #require(CompletionsHandler.parsePayload(buffer))
+        let dry = try #require(CompletionsHandler.dryParameters(from: payload))
+
+        #expect(dry.multiplier == 0.8)
+        #expect(dry.base == 1.75)
+        #expect(dry.allowedLength == 2)
+        #expect(dry.penaltyLastN == -1)
+        #expect(dry.sequenceBreakers == DRYParameters.defaultSequenceBreakers)
+    }
+
+    @Test func absentDryMultiplierDisablesDRY() throws {
+        let buffer = ByteBuffer(bytes: createValidCompletionRequest())
+
+        let payload = try #require(CompletionsHandler.parsePayload(buffer))
+
+        #expect(CompletionsHandler.dryParameters(from: payload) == nil)
+    }
+
+    @Test func zeroDryMultiplierDisablesDRY() throws {
+        let request: [String: Any] = [
+            "model": "test-model",
+            "messages": [["role": "user", "content": "Hi"]],
+            "dry_multiplier": 0
+        ]
+        let buffer = ByteBuffer(bytes: try JSONSerialization.data(withJSONObject: request))
+
+        let payload = try #require(CompletionsHandler.parsePayload(buffer))
+
+        #expect(CompletionsHandler.dryParameters(from: payload) == nil)
+    }
+
     // MARK: - Message Content Tests
 
     @Test func textMessageContent() {

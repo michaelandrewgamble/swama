@@ -50,24 +50,28 @@ public actor ModelRunner {
     /// Runs the model with chat messages, returning the generated output and token usage.
     public nonisolated func runWithChatUsage(
         chatMessages: [MLXLMCommon.Chat.Message],
-        parameters: GenerateParameters
+        parameters: GenerateParameters,
+        dry: DRYParameters? = nil
     ) async throws -> ChatRunResult {
         let userInput = MLXLMCommon.UserInput(chat: chatMessages)
         return try await runChat(
             userInput: userInput,
-            parameters: parameters
+            parameters: parameters,
+            dry: dry
         )
     }
 
     /// Non-streaming chat execution - collects all output and returns at the end
     public nonisolated func runChatNonStream(
         userInput: MLXLMCommon.UserInput,
-        parameters: GenerateParameters
+        parameters: GenerateParameters,
+        dry: DRYParameters? = nil
     ) async throws -> ChatRunResult {
         // For non-streaming, we don't provide callbacks, so runChat will accumulate internally
         try await runChat(
             userInput: userInput,
-            parameters: parameters
+            parameters: parameters,
+            dry: dry
         )
     }
 
@@ -75,6 +79,7 @@ public actor ModelRunner {
     public nonisolated func runChat(
         userInput: MLXLMCommon.UserInput,
         parameters: GenerateParameters,
+        dry: DRYParameters? = nil,
         onToken: (@Sendable (String) async throws -> Void)? = nil,
         onToolCall: (@Sendable (MLXLMCommon.ToolCall) async throws -> Void)? = nil
     ) async throws -> ChatRunResult {
@@ -131,12 +136,49 @@ public actor ModelRunner {
                 )
             }
 
+            let dryParameters = dry
             let generationStream = try await container.perform { context in
-                try generate(
-                    input: lmInput,
-                    parameters: generationParameters,
-                    context: context
+                guard let dryParameters, dryParameters.isEnabled else {
+                    return try generate(
+                        input: lmInput,
+                        parameters: generationParameters,
+                        context: context
+                    )
+                }
+
+                // DRY needs a custom processor, which `generate(parameters:)`
+                // cannot inject; build the iterator directly, chaining DRY
+                // after the engine's own penalty processors (llama.cpp
+                // order) and passing the parameter-derived cache explicitly
+                // so maxKVSize behavior is unchanged.
+                let dryProcessor = DRYLogitProcessor(
+                    parameters: dryParameters,
+                    resolvedPenaltyLastN: dryParameters.penaltyLastN < 0
+                        ? effectiveContextLimit
+                        : dryParameters.penaltyLastN,
+                    tokenizer: context.tokenizer,
+                    cacheKey: context.configuration.name
                 )
+                let processor = ChainedLogitProcessor(
+                    processors: [generationParameters.processor(), dryProcessor]
+                        .compactMap { $0 }
+                )
+                let iterator = try TokenIterator(
+                    input: lmInput,
+                    model: context.model,
+                    cache: context.model.newCache(parameters: generationParameters),
+                    processor: processor,
+                    sampler: generationParameters.sampler(),
+                    prefillStepSize: generationParameters.prefillStepSize,
+                    maxTokens: generationParameters.maxTokens
+                )
+                let (stream, _) = generateTask(
+                    promptTokenCount: lmInput.text.tokens.size,
+                    modelConfiguration: context.configuration,
+                    tokenizer: context.tokenizer,
+                    iterator: iterator
+                )
+                return stream
             }
 
             for await generationEvent in generationStream {

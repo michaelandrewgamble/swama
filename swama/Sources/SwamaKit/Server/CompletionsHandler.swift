@@ -21,6 +21,11 @@ public enum CompletionsHandler {
         let messages: [Message]
         let temperature: Float?
         let top_p: Float?
+        let dry_multiplier: Float?
+        let dry_base: Float?
+        let dry_allowed_length: Int?
+        let dry_penalty_last_n: Int?
+        let dry_sequence_breakers: [String]?
         let max_tokens: Int?
         let stream: Bool?
         let tools: [Tool]?
@@ -425,6 +430,7 @@ public enum CompletionsHandler {
                 temperature: payload.temperature ?? 0.6,
                 topP: payload.top_p ?? 1.0
             )
+            let dry = dryParameters(from: payload)
 
             // Convert tools to MLX ToolSpec format once here
             let tools: [ToolSpec]? = convertToolsToMLX(payload.tools)
@@ -436,6 +442,7 @@ public enum CompletionsHandler {
                     chatMessages: chatMessages,
                     model: payload.model,
                     parameters: parameters,
+                    dry: dry,
                     tools: tools
                 )
             }
@@ -446,6 +453,7 @@ public enum CompletionsHandler {
                     chatMessages: chatMessages,
                     model: payload.model,
                     parameters: parameters,
+                    dry: dry,
                     mlxTools: tools
                 )
             }
@@ -561,6 +569,7 @@ public enum CompletionsHandler {
         chatMessages: [MLXLMCommon.Chat.Message],
         model: String,
         parameters: GenerateParameters,
+        dry: DRYParameters? = nil,
         mlxTools: [ToolSpec]? = nil
     ) async throws {
         let result = try await runCancellingOnClose(channel: channel) {
@@ -574,7 +583,8 @@ public enum CompletionsHandler {
                 )
                 return try await runner.runChatNonStream(
                     userInput: userInput,
-                    parameters: parameters
+                    parameters: parameters,
+                    dry: dry
                 )
             }
         }
@@ -667,6 +677,7 @@ public enum CompletionsHandler {
         chatMessages: [MLXLMCommon.Chat.Message],
         model: String,
         parameters: GenerateParameters,
+        dry: DRYParameters? = nil,
         tools: [ToolSpec]? = nil
     ) async throws {
         actor ToolCallCounter {
@@ -718,6 +729,7 @@ public enum CompletionsHandler {
                     return try await runner.runChat(
                         userInput: userInput,
                         parameters: parameters,
+                        dry: dry,
                         onToken: { chunk in
                             let deltaJSON: [String: Any] = [
                                 "id": chunkId,
@@ -934,6 +946,25 @@ public enum CompletionsHandler {
         let jsonData = try JSONSerialization.data(withJSONObject: errorJSON)
         try await sendFullResponse(channel: channel, data: jsonData, status: status, version: .http1_1)
     }
+
+    /// Maps request `dry_*` fields onto `DRYParameters`, using llama.cpp's
+    /// names and defaults. Returns nil (DRY fully inert) unless
+    /// `dry_multiplier` is present and the resulting configuration is
+    /// enabled — DRY is strictly opt-in per request.
+    static func dryParameters(from payload: CompletionRequest) -> DRYParameters? {
+        guard let multiplier = payload.dry_multiplier else {
+            return nil
+        }
+        let parameters = DRYParameters(
+            multiplier: multiplier,
+            base: payload.dry_base ?? 1.75,
+            allowedLength: payload.dry_allowed_length ?? 2,
+            penaltyLastN: payload.dry_penalty_last_n ?? -1,
+            sequenceBreakers: payload.dry_sequence_breakers ?? DRYParameters.defaultSequenceBreakers
+        )
+        return parameters.isEnabled ? parameters : nil
+    }
+
 
     private static func parsePayload(_ buffer: ByteBuffer?) -> CompletionRequest? {
         guard let buffer,
