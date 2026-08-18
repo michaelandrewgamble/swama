@@ -33,11 +33,26 @@ public actor ModelRunner {
 
     // MARK: Lifecycle
 
-    /// - Parameter promptCacheStore: defaults to the process-wide singleton; overridable so
-    ///   tests can inject an isolated store instead of sharing global state.
-    public init(container: ModelContainer, promptCacheStore: PromptCacheStore = .shared) {
+    /// - Parameters:
+    ///   - promptCacheStore: defaults to the process-wide singleton; overridable so tests can
+    ///     inject an isolated store instead of sharing global state.
+    ///   - diskPromptCacheStore: defaults to the process-wide singleton (inert unless `serve`
+    ///     configured a `--prompt-cache-dir`); overridable so tests can point an isolated instance
+    ///     at a temp directory.
+    ///   - onDiskCheckpointScheduled: test-only seam. When a clean completion schedules a
+    ///     background disk checkpoint, the spawned `Task` handle is handed to this closure so a
+    ///     test can `await` it deterministically instead of racing or polling. Never set in
+    ///     production; the checkpoint is always fire-and-forget there.
+    public init(
+        container: ModelContainer,
+        promptCacheStore: PromptCacheStore = .shared,
+        diskPromptCacheStore: DiskPromptCacheStore = .shared,
+        onDiskCheckpointScheduled: (@Sendable (Task<Void, Never>) -> Void)? = nil
+    ) {
         self.container = container
         self.promptCacheStore = promptCacheStore
+        self.diskPromptCacheStore = diskPromptCacheStore
+        self.onDiskCheckpointScheduled = onDiskCheckpointScheduled
     }
 
     // MARK: Public
@@ -138,7 +153,7 @@ public actor ModelRunner {
             let modelName = await container.configuration.name
             let fullTokens = promptCacheTokenArray(lmInput.text.tokens)
 
-            let cacheDecision = resolvePromptCacheReuse(
+            var cacheDecision = resolvePromptCacheReuse(
                 enabled: PromptCacheConfig.isEnabled,
                 hasMediaInput: hasMediaInput,
                 modelName: modelName,
@@ -147,8 +162,28 @@ public actor ModelRunner {
                 store: promptCacheStore
             )
 
+            // L2 (disk): consulted only on an L1 no_slot miss (first request after a restart, or
+            // after this model's slot was evicted) -- never on `disabled`/`multimodal` (those must
+            // not touch either cache layer) and never when L1 already has a usable slot, even a
+            // partial one (a partial in-memory match is still strictly at least as good as
+            // whatever is on disk, and disk lookups are not free). The `isEnabled` check is cheap
+            // (in-memory actor state, no filesystem access either way) but still saves the
+            // manifest-load/lookup round trip whenever no `--prompt-cache-dir` was configured.
+            if case .miss(.noSlot) = cacheDecision, await diskPromptCacheStore.isEnabled {
+                if let diskDecision = await diskPromptCacheStore.resolve(
+                    modelName: modelName, newTokens: fullTokens, maxKVSize: maxKVSize
+                ) {
+                    cacheDecision = diskDecision
+                }
+            }
+
+            // Snapshotted immutably here: `container.perform`'s closure runs in
+            // concurrently-executing code, which cannot capture the `var` above directly (it is
+            // never mutated again after this point regardless).
+            let resolvedCacheDecision = cacheDecision
+
             let run: PromptCacheGenerationRun = try await container.perform { context in
-                switch cacheDecision {
+                switch resolvedCacheDecision {
                 case .miss(.disabled), .miss(.multimodal):
                     // Cache untouched -- feature off, or bypassed for multimodal content (image
                     // embeddings aren't in the token sequence a KV cache indexes by). This is
@@ -160,10 +195,11 @@ public actor ModelRunner {
                     )
                     return PromptCacheGenerationRun(stream: stream, task: nil, cache: nil, prefillMs: nil)
 
-                case let .reuse(matchedLength, reusedCache, _):
-                    // Cache hit: feed only the unmatched suffix, but prime the penalty
-                    // processors with the FULL history (not just the suffix), or their windowed
-                    // state would silently diverge from the uncached baseline.
+                case let .reuse(matchedLength, reusedCache, _, _):
+                    // Cache hit (memory or disk -- both proceed identically from here): feed only
+                    // the unmatched suffix, but prime the penalty processors with the FULL
+                    // history (not just the suffix), or their windowed state would silently
+                    // diverge from the uncached baseline.
                     let suffixInput = LMInput(tokens: MLXArray(Array(fullTokens[matchedLength...])))
                     return try buildPromptCacheGenerationRun(
                         iterInput: suffixInput,
@@ -249,7 +285,7 @@ public actor ModelRunner {
             // `resolvePromptCacheReuse`, or was never created for a fresh miss), never
             // half-written.
             if let cache = run.cache, thrownError == nil, !Task.isCancelled {
-                storePromptCacheIfReusable(
+                let storedInMemory = storePromptCacheIfReusable(
                     cache: cache,
                     fullTokens: fullTokens,
                     promptTokenCount: promptTokens,
@@ -257,6 +293,26 @@ public actor ModelRunner {
                     modelName: modelName,
                     store: promptCacheStore
                 )
+
+                // Disk checkpoint (L2), scheduled off-path -- never awaited here, never allowed to
+                // delay or block this response. `cache` is now checked back into the L1 slot the
+                // very next request on this model could check out and mutate as soon as this
+                // function returns, so `cache.map { $0.copy() }` makes an independent deep copy
+                // *synchronously, before* the detached Task is spawned -- the background write
+                // must never touch the live arrays it was handed back, only its own copy. The
+                // `.copy()` calls themselves only build a new lazy MLX graph node (cheap); the
+                // actual write -- and whatever GPU work evaluating that graph requires -- happens
+                // entirely inside the detached task, off the response path.
+                if storedInMemory, await diskPromptCacheStore.isEnabled {
+                    let checkpointSlot = PromptCacheSlot(
+                        tokens: fullTokens, cache: cache.map { $0.copy() }, maxKVSize: maxKVSize
+                    )
+                    let diskStore = diskPromptCacheStore
+                    let checkpointTask = Task.detached(priority: .utility) {
+                        await diskStore.checkpointIfNeeded(modelName: modelName, slot: checkpointSlot)
+                    }
+                    onDiskCheckpointScheduled?(checkpointTask)
+                }
             }
 
             if let thrownError {
@@ -283,6 +339,8 @@ public actor ModelRunner {
 
     private let container: ModelContainer
     private let promptCacheStore: PromptCacheStore
+    private let diskPromptCacheStore: DiskPromptCacheStore
+    private let onDiskCheckpointScheduled: (@Sendable (Task<Void, Never>) -> Void)?
 }
 
 // MARK: - RawOutputBuffer
@@ -620,7 +678,10 @@ private func promptCacheTokenArray(_ tokens: MLXArray) -> [Int] {
 }
 
 /// Logs the per-request prompt-cache metrics required for diagnosability: a silently-zero-hit
-/// cache should never look identical to a working one in the logs.
+/// cache should never look identical to a working one in the logs. `source` distinguishes a
+/// disk-served hit (`DiskPromptCacheStore`, only ever reached after an L1 `no_slot` miss) from an
+/// in-memory one, since both otherwise share the same `reason` taxonomy (`nil`/`.partialMismatch`)
+/// -- see `PromptCacheHitSource`.
 private func logPromptCacheDecision(
     decision: PromptCacheResolution,
     promptTokens: Int,
@@ -628,20 +689,24 @@ private func logPromptCacheDecision(
 ) {
     let cachedPrefix: Int
     let reason: PromptCacheMissReason?
+    let source: PromptCacheHitSource?
     switch decision {
-    case let .reuse(matchedLength, _, reuseReason):
+    case let .reuse(matchedLength, _, reuseReason, hitSource):
         cachedPrefix = matchedLength
         reason = reuseReason
+        source = hitSource
     case let .miss(missReason):
         cachedPrefix = 0
         reason = missReason
+        source = nil
     }
     let prefilledSuffix = promptTokens - cachedPrefix
     let prefillDescription = prefillMs.map { String(format: "%.1f", $0) } ?? "n/a"
     let reasonDescription = reason?.rawValue ?? "none"
+    let sourceDescription = source?.rawValue ?? "none"
 
     modelRunnerLogger.info(
-        "prompt_cache prompt_tokens=\(promptTokens) cached_prefix=\(cachedPrefix) prefilled_suffix=\(prefilledSuffix) prefill_ms=\(prefillDescription, privacy: .public) reason=\(reasonDescription, privacy: .public)"
+        "prompt_cache prompt_tokens=\(promptTokens) cached_prefix=\(cachedPrefix) prefilled_suffix=\(prefilledSuffix) prefill_ms=\(prefillDescription, privacy: .public) reason=\(reasonDescription, privacy: .public) source=\(sourceDescription, privacy: .public)"
     )
 }
 
@@ -649,6 +714,11 @@ private func logPromptCacheDecision(
 /// (discarding the tokens generated during this turn -- see the plan's "what's in the cache
 /// after generation" note) and stores it for the next turn, unless rotation makes it unsafe to
 /// reuse, in which case the slot is simply not written and the miss is logged for diagnosability.
+///
+/// - Returns: whether the trimmed cache was actually stored (i.e. was reusable). Callers use this
+///   to decide whether a disk checkpoint is even worth attempting -- a rotated/unreusable cache
+///   must never reach `DiskPromptCacheStore` either.
+@discardableResult
 private func storePromptCacheIfReusable(
     cache: [KVCache],
     fullTokens: [Int],
@@ -656,12 +726,12 @@ private func storePromptCacheIfReusable(
     maxKVSize: Int,
     modelName: String,
     store: PromptCacheStore
-) {
+) -> Bool {
     guard promptCacheIsReusable(cache) else {
         modelRunnerLogger.info(
             "prompt_cache store skipped model=\(modelName, privacy: .public) reason=\(PromptCacheMissReason.rotated.rawValue, privacy: .public)"
         )
-        return
+        return false
     }
 
     for layer in cache {
@@ -672,4 +742,5 @@ private func storePromptCacheIfReusable(
         modelName: modelName,
         slot: PromptCacheSlot(tokens: fullTokens, cache: cache, maxKVSize: maxKVSize)
     )
+    return true
 }

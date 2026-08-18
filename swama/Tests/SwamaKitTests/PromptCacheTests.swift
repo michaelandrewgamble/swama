@@ -300,12 +300,13 @@ struct PromptCacheReuseClassificationTests {
             newTokens: newTokens, maxKVSize: 4096, store: store
         )
 
-        guard case let .reuse(matchedLength, reusedCache, reason) = decision else {
+        guard case let .reuse(matchedLength, reusedCache, reason, source) = decision else {
             Issue.record("expected .reuse, got \(decision)")
             return
         }
         #expect(matchedLength == previousTokens.count)
         #expect(reason == nil)
+        #expect(source == .memory)
         #expect(reusedCache[0].offset == previousTokens.count)
         #expect(store.checkout(modelName: modelName) == nil, "slot must be consumed by checkout")
     }
@@ -329,12 +330,13 @@ struct PromptCacheReuseClassificationTests {
             newTokens: editedTokens, maxKVSize: 4096, store: store
         )
 
-        guard case let .reuse(matchedLength, _, reason) = decision else {
+        guard case let .reuse(matchedLength, _, reason, source) = decision else {
             Issue.record("expected .reuse (partial), got \(decision)")
             return
         }
         #expect(matchedLength == 4)
         #expect(reason == .partialMismatch)
+        #expect(source == .memory)
     }
 
     @Test func mismatchAtZeroWhenNothingInCommon() {
@@ -378,12 +380,13 @@ struct PromptCacheReuseClassificationTests {
             newTokens: previousTokens, maxKVSize: 4096, store: store
         )
 
-        guard case let .reuse(matchedLength, reusedCache, reason) = decision else {
+        guard case let .reuse(matchedLength, reusedCache, reason, source) = decision else {
             Issue.record("expected .reuse, got \(decision)")
             return
         }
         #expect(matchedLength == previousTokens.count - 1)
         #expect(reason == nil)
+        #expect(source == .memory)
         #expect(reusedCache[0].offset == previousTokens.count - 1)
     }
 
@@ -812,6 +815,68 @@ struct PromptCacheEndToEndTests {
         #expect(slot.cache[0].offset == result.promptTokens)
         #expect(slot.cache.allSatisfy { $0.offset == result.promptTokens })
     }
+
+    // MARK: - Gate (a): per-path determinism (Phase 2 verdict, phase-3 replacement gate)
+    //
+    // The Phase 2 real-model measurement found that cache-off and warm-cache-on outputs are NOT
+    // always byte-identical to *each other* (documented, hypothesized as Metal fp
+    // non-associativity between full-prefill and suffix-prefill kernel shapes -- see
+    // claude/specs/prompt-cache/phase2-results.md). The REVISED correctness gate this feature
+    // ships against is narrower and asserted forever below: each path is individually
+    // deterministic -- repeating the exact same request against a cache-off path, or repeating
+    // the exact same warm-hit request against an already-warm cache, must produce byte-identical
+    // output every time. This is what "byte-stability" actually promises; bitwise identity
+    // *across* the two paths is explicitly not the bar (see spec.md).
+
+    @Test func gateADeterminism_cacheOffRepeatedRequestsAreByteIdentical() async throws {
+        let (container, _) = makeTestContainer()
+        let parameters = GenerateParameters(maxTokens: 6, maxKVSize: 4096, temperature: 0)
+        let messages: [MLXLMCommon.Chat.Message] = [.system(words([0])), .user(words([1, 2, 3]))]
+
+        var outputs: [String] = []
+        for _ in 0 ..< 3 {
+            // A fresh `PromptCacheStore` every call: every one of these is independently a
+            // `no_slot` miss / full prefill -- functionally "the cache disabled", without racing
+            // process-wide env mutation under parallel Swift Testing (see
+            // `PromptCacheConfig`'s doc comment on why the `disabled` reason itself is tested via
+            // `resolvePromptCacheReuse(enabled: false)` directly instead).
+            let result = try await runUncached(container: container, messages: messages, parameters: parameters)
+            outputs.append(result.output)
+        }
+
+        #expect(outputs.count == 3)
+        #expect(outputs.allSatisfy { !$0.isEmpty })
+        #expect(Set(outputs).count == 1, "cache-off output must be byte-identical across repeats of the same request")
+    }
+
+    @Test func gateADeterminism_warmHitRepeatedRequestsAreByteIdentical() async throws {
+        let (container, _) = makeTestContainer()
+        let parameters = GenerateParameters(maxTokens: 6, maxKVSize: 4096, temperature: 0)
+        let store = PromptCacheStore()
+        let runner = ModelRunner(container: container, promptCacheStore: store)
+
+        // Turn 1 warms the slot.
+        _ = try await runner.runChat(
+            userInput: .init(chat: [.system(words([0])), .user(words([1, 2]))]), parameters: parameters
+        )
+
+        // Turn 2's exact request, repeated: every repeat is a clean full-prefix warm hit against
+        // whatever the previous repeat re-stored (which -- if the cache path is correct -- is
+        // always the same prompt, so always the same matched length and the same suffix).
+        let turn2Messages: [MLXLMCommon.Chat.Message] = [
+            .system(words([0])), .user(words([1, 2])), .assistant(words([9])), .user(words([3, 4]))
+        ]
+
+        var outputs: [String] = []
+        for _ in 0 ..< 3 {
+            let result = try await runner.runChat(userInput: .init(chat: turn2Messages), parameters: parameters)
+            outputs.append(result.output)
+        }
+
+        #expect(outputs.count == 3)
+        #expect(outputs.allSatisfy { !$0.isEmpty })
+        #expect(Set(outputs).count == 1, "warm-hit output must be byte-identical across repeats of the same request")
+    }
 }
 
 // MARK: - Counter
@@ -823,5 +888,464 @@ private final class Counter: @unchecked Sendable {
 
     func increment() {
         value += 1
+    }
+}
+
+// MARK: - Disk prompt-cache (L2) test fixtures
+
+/// A fresh, unique temp directory for one test's disk store -- never shared between tests, so
+/// parallel Swift Testing execution can't cross-contaminate manifests. Callers are expected to
+/// `defer { try? FileManager.default.removeItem(at: dir) }` immediately after.
+private func makeTempDiskCacheDir() -> URL {
+    FileManager.default.temporaryDirectory
+        .appendingPathComponent("swama-prompt-cache-test-\(UUID().uuidString)", isDirectory: true)
+}
+
+/// Collects the `Task` handles `ModelRunner`'s `onDiskCheckpointScheduled` hook hands back, so a
+/// test can deterministically `await` every background disk checkpoint a run scheduled instead of
+/// racing it or polling for the file to appear. Appends happen synchronously on `runChat`'s own
+/// call stack (never from a genuinely concurrent context within one test), so no locking is used
+/// here, matching `Counter` above.
+private final class TaskCollector: @unchecked Sendable {
+    private var tasks: [Task<Void, Never>] = []
+
+    func append(_ task: Task<Void, Never>) {
+        tasks.append(task)
+    }
+
+    func awaitAll() async {
+        for task in tasks {
+            await task.value
+        }
+    }
+}
+
+// MARK: - DiskPromptCacheStoreTests (whitebox: DiskPromptCacheStore directly, real safetensors)
+
+@Suite("Prompt cache: disk (L2) store")
+struct DiskPromptCacheStoreTests {
+    @Test func noDirectoryConfiguredMeansNoFilesystemAccess() async throws {
+        // `directory: nil` is the "disabled" state -- every method below is documented to
+        // early-return before ever touching `FileManager`. This test pins the *observable*
+        // contract (never surfaces a hit, never throws, `isEnabled == false`); the "never touches
+        // the filesystem" half of the claim is the `guard let directory else { return }` that is
+        // the first line of every method, reviewable directly in DiskPromptCacheStore.swift.
+        let store = DiskPromptCacheStore(directory: nil)
+        #expect(await store.isEnabled == false)
+
+        let tokens = Array(1 ... 300)
+        let cache = makeRotatedCache(tokens: tokens, layerCount: 1, maxKVSize: 4096)
+        await store.checkpointIfNeeded(
+            modelName: "m", slot: PromptCacheSlot(tokens: tokens, cache: cache, maxKVSize: 4096)
+        )
+
+        let resolved = await store.resolve(modelName: "m", newTokens: tokens + [1], maxKVSize: 4096)
+        #expect(resolved == nil, "a disabled store must never report a hit")
+        #expect(await store.manifestSnapshot().isEmpty)
+    }
+
+    @Test func saveLoadRoundTripRestoresEquivalentCacheStateAndTokens() async throws {
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DiskPromptCacheStore(directory: dir)
+        let modelName = "disk-roundtrip-model"
+        let maxKVSize = 4096
+
+        let tokens = Array(1 ... 300) // >= 256 tokens so the checkpoint threshold is met outright
+        let layerCount = 2
+        let cache = makeRotatedCache(tokens: tokens, layerCount: layerCount, maxKVSize: maxKVSize)
+        #expect(promptCacheIsReusable(cache), "setup sanity: cache must not have rotated")
+
+        await store.checkpointIfNeeded(
+            modelName: modelName, slot: PromptCacheSlot(tokens: tokens, cache: cache, maxKVSize: maxKVSize)
+        )
+        #expect(await store.manifestSnapshot().count == 1)
+
+        let resolved = await store.resolve(modelName: modelName, newTokens: tokens + [301, 302], maxKVSize: maxKVSize)
+        guard case let .reuse(matchedLength, restoredCache, reason, source) = resolved else {
+            Issue.record("expected a disk .reuse, got \(String(describing: resolved))")
+            return
+        }
+        #expect(source == .disk)
+        #expect(reason == nil, "a full-prefix disk match reports a clean hit, same as an in-memory one")
+        #expect(matchedLength == tokens.count)
+        #expect(restoredCache.count == layerCount)
+        #expect(restoredCache.allSatisfy { $0.offset == tokens.count }, "restored offsets must match the saved token count exactly")
+    }
+
+    @Test func checkpointDebounceRequires256TokenGrowthSinceLastPersisted() async throws {
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DiskPromptCacheStore(directory: dir)
+        let modelName = "debounce-model"
+        let maxKVSize = 4096
+
+        // Below threshold from an empty manifest (baseline 0): must not write.
+        let tokensBelow = Array(1 ... 255)
+        await store.checkpointIfNeeded(
+            modelName: modelName,
+            slot: PromptCacheSlot(
+                tokens: tokensBelow,
+                cache: makeRotatedCache(tokens: tokensBelow, layerCount: 1, maxKVSize: maxKVSize),
+                maxKVSize: maxKVSize
+            )
+        )
+        #expect(await store.manifestSnapshot().isEmpty, "below-threshold growth from an empty store must not write")
+
+        // Exactly at threshold: must write.
+        let tokensAt = Array(1 ... 256)
+        await store.checkpointIfNeeded(
+            modelName: modelName,
+            slot: PromptCacheSlot(
+                tokens: tokensAt,
+                cache: makeRotatedCache(tokens: tokensAt, layerCount: 1, maxKVSize: maxKVSize),
+                maxKVSize: maxKVSize
+            )
+        )
+        let afterFirstWrite = await store.manifestSnapshot()
+        #expect(afterFirstWrite.count == 1, "at-threshold growth must write a checkpoint")
+        let firstId = afterFirstWrite[0].id
+
+        // A further +51 tokens (below the next 256-token threshold): must not write, and the
+        // existing entry must be untouched.
+        let tokensSmallGrowth = tokensAt + Array(1000 ... 1050)
+        await store.checkpointIfNeeded(
+            modelName: modelName,
+            slot: PromptCacheSlot(
+                tokens: tokensSmallGrowth,
+                cache: makeRotatedCache(tokens: tokensSmallGrowth, layerCount: 1, maxKVSize: maxKVSize),
+                maxKVSize: maxKVSize
+            )
+        )
+        let afterSmallGrowth = await store.manifestSnapshot()
+        #expect(afterSmallGrowth.count == 1)
+        #expect(afterSmallGrowth[0].tokens.count == tokensAt.count, "no write below threshold -- entry must be unchanged")
+
+        // A further +301 tokens (above threshold): must write, extending the SAME entry in place
+        // (same id -- one growing conversation occupies one manifest row, not one per checkpoint).
+        let tokensBigGrowth = tokensAt + Array(1000 ... 1300)
+        await store.checkpointIfNeeded(
+            modelName: modelName,
+            slot: PromptCacheSlot(
+                tokens: tokensBigGrowth,
+                cache: makeRotatedCache(tokens: tokensBigGrowth, layerCount: 1, maxKVSize: maxKVSize),
+                maxKVSize: maxKVSize
+            )
+        )
+        let afterBigGrowth = await store.manifestSnapshot()
+        #expect(afterBigGrowth.count == 1, "a continuation must extend the same entry, not create a new one")
+        #expect(afterBigGrowth[0].id == firstId)
+        #expect(afterBigGrowth[0].tokens.count == tokensBigGrowth.count, "write at/above threshold must persist the new, longer state")
+    }
+
+    @Test func longestPrefixSelectionAcrossMultipleDiskEntriesNotJustMostRecent() async throws {
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DiskPromptCacheStore(directory: dir)
+        let modelName = "disk-multi-entry"
+        let maxKVSize = 4096
+
+        let entryATokens = Array(1 ... 260)
+        let entryBTokens = Array(1 ... 200) + Array(900 ... 960) // shares only the first 200 with A
+
+        // Written in B-then-A order so a later assertion that B wins (despite A being the more
+        // recently written entry) actually discriminates "longest prefix" from "most recent".
+        await store.checkpointIfNeeded(
+            modelName: modelName,
+            slot: PromptCacheSlot(
+                tokens: entryBTokens,
+                cache: makeRotatedCache(tokens: entryBTokens, layerCount: 1, maxKVSize: maxKVSize),
+                maxKVSize: maxKVSize
+            )
+        )
+        await store.checkpointIfNeeded(
+            modelName: modelName,
+            slot: PromptCacheSlot(
+                tokens: entryATokens,
+                cache: makeRotatedCache(tokens: entryATokens, layerCount: 1, maxKVSize: maxKVSize),
+                maxKVSize: maxKVSize
+            )
+        )
+        #expect(await store.manifestSnapshot().count == 2, "A and B are not continuations of each other -- two entries expected")
+
+        // Extends B's branch by two more tokens: shares all 261 of B's tokens, but only 200 of A's.
+        let query = entryBTokens + [9999, 9998]
+        let resolved = await store.resolve(modelName: modelName, newTokens: query, maxKVSize: maxKVSize)
+        guard case let .reuse(matchedLength, _, _, source) = resolved else {
+            Issue.record("expected a disk .reuse, got \(String(describing: resolved))")
+            return
+        }
+        #expect(source == .disk)
+        #expect(matchedLength == entryBTokens.count, "must pick the entry with the longer common prefix")
+    }
+
+    @Test func lruEvictionAtCapEvictsOldestAndDeletesItsFile() async throws {
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cap = 3
+        let store = DiskPromptCacheStore(directory: dir, cap: cap)
+        let maxKVSize = 4096
+
+        // Each entry uses a different model name (and disjoint token ranges) so none is treated
+        // as a continuation of another -- the cap applies globally, across models.
+        for index in 0 ... cap {
+            let tokens = Array((index * 10000) ..< (index * 10000 + 260))
+            await store.checkpointIfNeeded(
+                modelName: "model-\(index)",
+                slot: PromptCacheSlot(
+                    tokens: tokens,
+                    cache: makeRotatedCache(tokens: tokens, layerCount: 1, maxKVSize: maxKVSize),
+                    maxKVSize: maxKVSize
+                )
+            )
+        }
+
+        let entries = await store.manifestSnapshot()
+        #expect(entries.count == cap, "manifest must never exceed the configured cap")
+
+        // The first-written entry (model-0) is the oldest by lastUsed and must have been evicted.
+        let resolvedEvicted = await store.resolve(modelName: "model-0", newTokens: Array(0 ..< 260), maxKVSize: maxKVSize)
+        #expect(resolvedEvicted == nil, "the oldest entry must be evicted once the cap is exceeded")
+
+        // The most-recently-written entry must survive.
+        let survivorTokens = Array((cap * 10000) ..< (cap * 10000 + 260))
+        let resolvedSurvivor = await store.resolve(
+            modelName: "model-\(cap)", newTokens: survivorTokens + [1], maxKVSize: maxKVSize
+        )
+        guard case .reuse = resolvedSurvivor else {
+            Issue.record("expected the most recent entry to survive eviction")
+            return
+        }
+
+        let filesRemaining = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "safetensors" }
+        #expect(filesRemaining.count == cap, "an evicted entry's safetensors file must be deleted, not just unlisted")
+    }
+
+    @Test func corruptSafetensorsFileIsDeletedOnLoadFailureAndFallsThrough() async throws {
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DiskPromptCacheStore(directory: dir)
+        let modelName = "corrupt-model"
+        let maxKVSize = 4096
+        let tokens = Array(1 ... 260)
+
+        await store.checkpointIfNeeded(
+            modelName: modelName,
+            slot: PromptCacheSlot(
+                tokens: tokens,
+                cache: makeRotatedCache(tokens: tokens, layerCount: 1, maxKVSize: maxKVSize),
+                maxKVSize: maxKVSize
+            )
+        )
+        let entries = await store.manifestSnapshot()
+        #expect(entries.count == 1)
+        let fileURL = dir.appendingPathComponent("\(entries[0].id).safetensors")
+        try Data("not a safetensors file, simulating on-disk corruption".utf8).write(to: fileURL)
+
+        let resolved = await store.resolve(modelName: modelName, newTokens: tokens + [1], maxKVSize: maxKVSize)
+        #expect(resolved == nil, "a corrupt file must fall through to a full miss, never throw or crash")
+
+        let entriesAfter = await store.manifestSnapshot()
+        #expect(entriesAfter.isEmpty, "the corrupt entry must be removed from the manifest")
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path), "the corrupt file itself must be deleted")
+    }
+
+    @Test func corruptManifestIsHandledByStartingFresh() async throws {
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("{ this is not valid json manifest".utf8).write(to: dir.appendingPathComponent("manifest.json"))
+
+        let store = DiskPromptCacheStore(directory: dir)
+        #expect(await store.manifestSnapshot().isEmpty, "a corrupt manifest must be treated as empty, never crash")
+
+        // And the store must still be fully usable afterward (starts fresh, not wedged).
+        let tokens = Array(1 ... 260)
+        await store.checkpointIfNeeded(
+            modelName: "m",
+            slot: PromptCacheSlot(
+                tokens: tokens,
+                cache: makeRotatedCache(tokens: tokens, layerCount: 1, maxKVSize: 4096),
+                maxKVSize: 4096
+            )
+        )
+        let resolved = await store.resolve(modelName: "m", newTokens: tokens + [1], maxKVSize: 4096)
+        guard case .reuse = resolved else {
+            Issue.record("expected a usable store after manifest corruption")
+            return
+        }
+    }
+
+    @Test func missingManifestIsHandledAsAnEmptyStore() async throws {
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // The directory itself is not even created yet -- simulates the very first run against a
+        // brand-new `--prompt-cache-dir`.
+        let store = DiskPromptCacheStore(directory: dir)
+        #expect(await store.manifestSnapshot().isEmpty)
+    }
+}
+
+// MARK: - DiskPromptCacheEndToEndTests (blackbox: real ModelRunner.runChat + disk round trips)
+
+@Suite("Prompt cache: disk (L2) end to end")
+struct DiskPromptCacheEndToEndTests {
+    @Test func restartSurvivalServesADiskHitAfterL1IsGoneAndGenerationMatchesThePreRestartWarmPath() async throws {
+        let (container, _) = makeTestContainer()
+        let modelName = await container.configuration.name
+        let parameters = GenerateParameters(maxTokens: 5, maxKVSize: 4096, temperature: 0)
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let bigSystem = words(Array(1 ... 300)) // >= 256 post-template tokens -> checkpoints on turn 1
+        let turn1Messages: [MLXLMCommon.Chat.Message] = [.system(bigSystem), .user(words([1]))]
+
+        // "Before restart": a warm L1 slot plus a disk checkpoint written off-path.
+        let collector = TaskCollector()
+        let diskStoreBeforeRestart = DiskPromptCacheStore(directory: dir)
+        let runner1 = ModelRunner(
+            container: container, promptCacheStore: PromptCacheStore(),
+            diskPromptCacheStore: diskStoreBeforeRestart,
+            onDiskCheckpointScheduled: { collector.append($0) }
+        )
+        let turn1 = try await runner1.runChat(userInput: .init(chat: turn1Messages), parameters: parameters)
+        await collector.awaitAll() // the checkpoint must have landed on disk before "restarting"
+        #expect(await diskStoreBeforeRestart.manifestSnapshot().count == 1)
+
+        var turn2Messages = turn1Messages
+        turn2Messages.append(.assistant(turn1.output))
+        turn2Messages.append(.user(words([2])))
+
+        // The "pre-restart warm path" reference: continue on runner1, whose L1 slot is still warm.
+        let warmContinuation = try await runner1.runChat(userInput: .init(chat: turn2Messages), parameters: parameters)
+        // Turn 2 also schedules its own (debounced, no-op) checkpoint attempt against
+        // `diskStoreBeforeRestart` -- drained here so nothing is still touching `dir` once the
+        // "after restart" section below starts operating on it through a second, unsynchronized
+        // `DiskPromptCacheStore` instance.
+        await collector.awaitAll()
+
+        // "After restart": a brand-new PromptCacheStore (empty L1) and a brand-new
+        // DiskPromptCacheStore instance constructed fresh over the SAME directory, simulating a
+        // new process started with the same `--prompt-cache-dir`.
+        let store2 = PromptCacheStore()
+        let diskStoreAfterRestart = DiskPromptCacheStore(directory: dir)
+        let runner2 = ModelRunner(container: container, promptCacheStore: store2, diskPromptCacheStore: diskStoreAfterRestart)
+        let restartedContinuation = try await runner2.runChat(userInput: .init(chat: turn2Messages), parameters: parameters)
+
+        #expect(
+            restartedContinuation.output == warmContinuation.output,
+            "disk-served continuation after restart must match the pre-restart warm path"
+        )
+        #expect(
+            store2.peek(modelName: modelName) != nil,
+            "a successful disk-served turn must re-warm the L1 slot, same as any other clean completion"
+        )
+    }
+
+    @Test func corruptSafetensorsFileIsDeletedAndTheRequestStillSucceedsEndToEnd() async throws {
+        let (container, _) = makeTestContainer()
+        let parameters = GenerateParameters(maxTokens: 5, maxKVSize: 4096, temperature: 0)
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let bigSystem = words(Array(1 ... 300))
+        let seedMessages: [MLXLMCommon.Chat.Message] = [.system(bigSystem), .user(words([1]))]
+
+        let collector = TaskCollector()
+        let diskStore = DiskPromptCacheStore(directory: dir)
+        let seedRunner = ModelRunner(
+            container: container, promptCacheStore: PromptCacheStore(), diskPromptCacheStore: diskStore,
+            onDiskCheckpointScheduled: { collector.append($0) }
+        )
+        let seedResult = try await seedRunner.runChat(userInput: .init(chat: seedMessages), parameters: parameters)
+        await collector.awaitAll()
+
+        let entries = await diskStore.manifestSnapshot()
+        #expect(entries.count == 1)
+        let corruptedId = entries[0].id
+        try Data("garbage on disk".utf8).write(to: dir.appendingPathComponent("\(corruptedId).safetensors"))
+
+        // A fresh runner (empty L1, same disk dir) continuing the same conversation must still
+        // succeed -- falling through to a full prefill rather than failing the request. That full
+        // prefill is itself, correctly, a fresh clean completion, so it legitimately schedules its
+        // own new background checkpoint once it's done (recovery re-establishes a usable disk
+        // entry for next time); the second collector lets this test wait for THAT task too,
+        // instead of racing it.
+        let freshCollector = TaskCollector()
+        var continuationMessages = seedMessages
+        continuationMessages.append(.assistant(seedResult.output))
+        continuationMessages.append(.user(words([2])))
+        let freshRunner = ModelRunner(
+            container: container, promptCacheStore: PromptCacheStore(), diskPromptCacheStore: diskStore,
+            onDiskCheckpointScheduled: { freshCollector.append($0) }
+        )
+        let result = try await freshRunner.runChat(userInput: .init(chat: continuationMessages), parameters: parameters)
+        #expect(!result.output.isEmpty)
+        await freshCollector.awaitAll()
+
+        let entriesAfter = await diskStore.manifestSnapshot()
+        #expect(!entriesAfter.contains { $0.id == corruptedId }, "the corrupt entry must be removed once discovered")
+        #expect(entriesAfter.count == 1, "recovery's own full prefill legitimately re-establishes a fresh checkpoint")
+    }
+
+    @Test func asyncCheckpointDoesNotCorruptASlotConcurrentlyCheckedOutByTheNextRequest() async throws {
+        let (container, _) = makeTestContainer()
+        let parameters = GenerateParameters(maxTokens: 4, maxKVSize: 4096, temperature: 0)
+        let dir = makeTempDiskCacheDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let diskStore = DiskPromptCacheStore(directory: dir)
+        let store = PromptCacheStore()
+
+        let collector = TaskCollector()
+        let runner = ModelRunner(
+            container: container, promptCacheStore: store, diskPromptCacheStore: diskStore,
+            onDiskCheckpointScheduled: { collector.append($0) }
+        )
+
+        let bigSystem = words(Array(1 ... 300)) // >= 256 tokens -- triggers a checkpoint on turn 1
+        let turn1Messages: [MLXLMCommon.Chat.Message] = [.system(bigSystem), .user(words([1]))]
+        let turn1 = try await runner.runChat(userInput: .init(chat: turn1Messages), parameters: parameters)
+
+        // Deliberately do NOT await the scheduled checkpoint task before issuing the next
+        // request -- this is exactly the race the write-path design flags: turn 1's background
+        // disk write may still be reading its (copied) cache state while turn 2 checks the SAME
+        // L1 slot back out and mutates the live KVCache objects turn 1 handed back.
+        var turn2Messages = turn1Messages
+        turn2Messages.append(.assistant(turn1.output))
+        turn2Messages.append(.user(words([2])))
+        let turn2 = try await runner.runChat(userInput: .init(chat: turn2Messages), parameters: parameters)
+        let baseline = try await runUncached(container: container, messages: turn2Messages, parameters: parameters)
+
+        #expect(turn2.output == baseline.output, "a concurrent background checkpoint must never corrupt the live slot")
+
+        // Now drain the checkpoint task(s) and confirm the disk write completed successfully and
+        // reflects exactly turn 1's prompt state, undisturbed by turn 2's concurrent mutation of
+        // the live cache (turn 2 only added a handful of tokens -- well under the next 256-token
+        // threshold -- so the manifest must still show exactly one entry, sized to turn 1).
+        await collector.awaitAll()
+        let entries = await diskStore.manifestSnapshot()
+        #expect(entries.count == 1)
+        #expect(entries[0].tokens.count == turn1.promptTokens)
+    }
+}
+
+// MARK: - DiskPromptCacheConfigTests
+
+@Suite("Prompt cache: disk config resolution")
+struct DiskPromptCacheConfigTests {
+    @Test func explicitPathAlwaysWins() {
+        let resolved = DiskPromptCacheConfig.resolveDirectory(explicit: "/tmp/some-explicit-swama-cache-dir")
+        #expect(resolved?.path == "/tmp/some-explicit-swama-cache-dir")
+    }
+
+    @Test func emptyExplicitIsTreatedAsAbsentNotAsALiteralPath() {
+        // An empty `--prompt-cache-dir` must fall through exactly like an absent one, not be
+        // treated as a literal (nonsensical) empty-string path. Checked by equivalence rather
+        // than by asserting a specific fallback value, since that depends on
+        // SWAMA_PROMPT_CACHE_DIR's actual state in whatever environment runs this test -- which
+        // this test deliberately never reads or mutates directly (see `PromptCacheConfig`'s doc
+        // comment on why env mutation is avoided under parallel Swift Testing).
+        #expect(DiskPromptCacheConfig.resolveDirectory(explicit: "") == DiskPromptCacheConfig.resolveDirectory(explicit: nil))
     }
 }

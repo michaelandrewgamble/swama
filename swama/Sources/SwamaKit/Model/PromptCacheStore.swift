@@ -50,6 +50,20 @@ public enum PromptCacheMissReason: String, Sendable {
     case kvConfigChanged = "kv_config_changed"
 }
 
+// MARK: - PromptCacheHitSource
+
+/// Which layer served a `.reuse` resolution -- the in-memory L1 slot (`PromptCacheStore`) or the
+/// on-disk L2 checkpoint (`DiskPromptCacheStore`, consulted only after an L1 `no_slot` miss). Kept
+/// as a field on `PromptCacheResolution.reuse` rather than a distinct miss-reason-style taxonomy,
+/// since a disk hit is otherwise classified exactly like a memory hit (same `matchedLength`/
+/// `reason` semantics) -- this is purely a diagnosability tag for the metrics log, so a
+/// silently-disk-served request is distinguishable from an in-memory one without changing what
+/// "hit" or "partial" mean.
+public enum PromptCacheHitSource: String, Sendable {
+    case memory
+    case disk
+}
+
 // MARK: - PromptCacheResolution
 
 /// The outcome of trying to reuse a model's prompt cache for one request's token sequence.
@@ -60,8 +74,9 @@ enum PromptCacheResolution: @unchecked Sendable {
     /// Reuse the cache starting at `matchedLength` tokens in (already capped so the caller has
     /// at least one suffix token to feed the `TokenIterator`, and already trimmed to that
     /// offset). `reason` is `.partialMismatch` when the match was shorter than the entire
-    /// cached prefix, `nil` for a clean full-prefix hit (a plain append).
-    case reuse(matchedLength: Int, cache: [KVCache], reason: PromptCacheMissReason?)
+    /// cached prefix, `nil` for a clean full-prefix hit (a plain append). `source` says which
+    /// layer served it -- see `PromptCacheHitSource`.
+    case reuse(matchedLength: Int, cache: [KVCache], reason: PromptCacheMissReason?, source: PromptCacheHitSource)
 
     /// No reuse at all; the caller must prefill the full prompt.
     case miss(reason: PromptCacheMissReason)
@@ -221,5 +236,5 @@ func resolvePromptCacheReuse(
     }
 
     let reason: PromptCacheMissReason? = matched < slot.tokens.count ? .partialMismatch : nil
-    return .reuse(matchedLength: trimTarget, cache: slot.cache, reason: reason)
+    return .reuse(matchedLength: trimTarget, cache: slot.cache, reason: reason, source: .memory)
 }

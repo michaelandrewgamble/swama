@@ -14,6 +14,12 @@ struct Serve: AsyncParsableCommand {
     @Option(name: .long, help: "Port to bind to (default: from SWAMA_PORT env var or 28100)")
     var port: Int?
 
+    @Option(
+        name: .long,
+        help: "Directory to persist prompt/KV-cache checkpoints to disk across restarts (default: SWAMA_PROMPT_CACHE_DIR env var, or disabled)."
+    )
+    var promptCacheDir: String?
+
     @OptionGroup()
     var commonOptions: CommonRunOptions
 
@@ -31,6 +37,12 @@ struct Serve: AsyncParsableCommand {
         if let limit = commonOptions.resolvedContextLimit {
             await ContextLimitConfig.shared.updateLimit(limit)
             print("CLI Serve: Context limit set to \(limit) tokens.")
+        }
+
+        let resolvedPromptCacheDir = DiskPromptCacheConfig.resolveDirectory(explicit: promptCacheDir)
+        await DiskPromptCacheStore.shared.configure(directory: resolvedPromptCacheDir)
+        if let resolvedPromptCacheDir {
+            print("CLI Serve: Prompt cache disk persistence enabled at \(resolvedPromptCacheDir.path)")
         }
 
         // The runForCLI method now encapsulates the NIO server setup and lifecycle for the CLI.
