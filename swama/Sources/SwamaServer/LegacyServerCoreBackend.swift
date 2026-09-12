@@ -51,6 +51,7 @@ struct LegacyServerCoreBackend: SwamaEngineBackend {
                     userInput: input,
                     parameters: makeParameters(request.options),
                     contextLimit: request.options.contextLimit,
+                    dry: makeDRYParameters(request.options),
                     onToken: { try await onEvent?(.textDelta($0)) },
                     onToolCall: { try await onEvent?(.toolCall(.init($0))) }
                 )
@@ -214,6 +215,23 @@ struct LegacyServerCoreBackend: SwamaEngineBackend {
         case .tool:
             return .tool(text, id: message.toolCallID)
         }
+    }
+
+    /// Maps request `dry*` fields onto `DRYParameters`, using llama.cpp's names and defaults.
+    /// Returns nil (DRY fully inert) unless `dryMultiplier` is present and the resulting
+    /// configuration is enabled -- DRY is strictly opt-in per request.
+    func makeDRYParameters(_ options: GenerationOptions) -> DRYParameters? {
+        guard let multiplier = options.dryMultiplier else {
+            return nil
+        }
+        let parameters = DRYParameters(
+            multiplier: multiplier,
+            base: options.dryBase,
+            allowedLength: options.dryAllowedLength,
+            penaltyLastN: options.dryPenaltyLastN,
+            sequenceBreakers: options.drySequenceBreakers
+        )
+        return parameters.isEnabled ? parameters : nil
     }
 
     func makeParameters(_ options: GenerationOptions) -> GenerateParameters {

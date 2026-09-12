@@ -59,7 +59,11 @@ private let lineage: [LineageEntry] = [
     ),
     .init(
         path: "Config/PromptCacheConfig.swift",
-        legacySHA256: "e4164039769c52647c21ea0b7d5b587c420ce58f25364cd191850d8e898e25d7",
+        // legacySHA256 updated 2026-09-12 (local/sync-2026-09-12): this file gained
+        // `slotsPerModel`/`setSlotsPerModelOverride` for the per-model LRU cache (local commit
+        // 80704f7, carried forward in the upstream sync); SwamaRuntime's copy is untouched, so
+        // only the legacy side moves. `enum PromptCacheConfig` is still present in both.
+        legacySHA256: "a806ae42263b7a3f511820a6f6b39abfba5c42f5ae4928a918c2aa6d403f22b0",
         runtimeSHA256: "53bae5a8074f438b11dd853c64b88423cca50cc66a0209e686d4fa2bc2c1ed86",
         derivedSymbols: ["enum PromptCacheConfig"]
     ),
@@ -156,17 +160,22 @@ private let lineage: [LineageEntry] = [
         ]
     ),
     .init(
+        // legacySHA256 updated 2026-09-12 (local/sync-2026-09-12): DRY-processor injection and
+        // disk (L2) checkpoint scheduling (local commits 521a29e, 38bf2d8, carried forward in
+        // the upstream sync) were added to the legacy copy only. SwamaRuntime's copy is
+        // untouched, so only the legacy side moves. All three derived symbols are still present.
         path: "Model/ModelRunner.swift",
-        legacySHA256: "4e29ee4fb09d9fc8ec76e353a280214165936f7f09ba3a5b129e4b865c34fff6",
+        legacySHA256: "f162096c0ff8f8c882d0499a1ef11210505281ad0dce76d85210de20136d2ddf",
         runtimeSHA256: "eb60d9b94d013522be7ceb2c810d1eb9027ce9f0ca958df68b585d04747fe32c",
         derivedSymbols: ["actor ModelRunner", "struct ChatRunResult", "func runChat"]
     ),
-    .init(
-        path: "Model/PromptCacheStore.swift",
-        legacySHA256: "016497d685e246fd42b6ca3d5ad1333a6d235175722085e03badcd99174f14af",
-        runtimeSHA256: "ac9d2c8e868375c8bc98e3d2fd8334de7433a7d5ac8e64264cb6f91eef33f444",
-        derivedSymbols: ["class PromptCacheStore", "func checkout", "func checkin"]
-    ),
+    // Model/PromptCacheStore.swift intentionally dropped from this lineage 2026-09-12
+    // (local/sync-2026-09-12): the legacy copy now carries the per-model LRU generalization
+    // (local commit 80704f7) on top of upstream's epoch/kvConfig hardening (PR #123's review
+    // round, commit a93b209) -- `checkout`/`checkoutOrCurrentEpoch` no longer exist there,
+    // replaced by the LRU-aware `takeBestMatch`, so this file has permanently diverged from
+    // SwamaRuntime's copy rather than merely drifted in hash. See
+    // claude/specs/settings/status.md's 2026-09-12 entries in the paired-product-design repo.
     .init(
         path: "Model/StreamingDetokenizer.swift",
         legacySHA256: "03ab47960c87c34da70d6fc2fab9c88d2e3b6726af86c15473f8472079e29b9d",

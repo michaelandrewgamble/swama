@@ -2,15 +2,28 @@
 //  PromptCacheStore.swift
 //  SwamaKit
 //
-//  In-memory, one-slot-per-model prompt/KV-cache used by `ModelRunner.runChat` to avoid
-//  re-prefilling the shared prefix of a multi-turn conversation. See
-//  claude/specs/prompt-cache/plan.md ("Design (v1)" and "Phase-1 amendments") for the design
-//  this implements.
+//  In-memory prompt/KV-cache used by `ModelRunner.runChat` to avoid re-prefilling the shared
+//  prefix of a multi-turn conversation. Each model keeps a small LRU of slots (default 2,
+//  `SWAMA_PROMPT_CACHE_SLOTS` / `--prompt-cache-slots`) rather than a single one, so a utility
+//  generation on the same model (e.g. a background summarization job with a different prompt
+//  prefix) does not evict a live conversation's warm prefix.
+//
+//  This is a 2026-09-12 sync merge: upstream (Trans-N-ai/swama) rewrote the single-slot v1 store
+//  for epoch-versioned invalidation and a full KV-config fingerprint (PR #123 review round,
+//  commit a93b209) after this project's own single-slot -> LRU generalization (local commit
+//  80704f7) had already shipped against the pre-review v1 shape. This file carries both forward
+//  together: `Entry`/`State.slots: [String: [Entry]]`/`takeBestMatch` is the LRU generalization;
+//  `PromptCacheEpoch`/`modelEpochs`/`globalEpoch`/`PromptCacheKVConfig` (replacing the old bare
+//  `maxKVSize` fingerprint) is upstream's hardening. See claude/specs/prompt-cache/plan.md and
+//  claude/specs/prompt-cache-lru/ in the paired-product-design repo for the original designs.
 //
 
 import Foundation
 @preconcurrency import MLXLMCommon
+import OSLog
 import Synchronization
+
+private let promptCacheStoreLogger: Logger = .init(subsystem: "SwamaKit", category: "PromptCacheStore")
 
 // MARK: - PromptCacheMissReason
 
@@ -21,7 +34,7 @@ public enum PromptCacheMissReason: String, Sendable {
     /// `SWAMA_PROMPT_CACHE=0`.
     case disabled
 
-    /// No slot exists for this model yet (first request, or the previous slot was dropped by
+    /// No slot exists for this model yet (first request, or every previous slot was dropped by
     /// eviction/memory pressure/cancellation). Also covers a model swap, since slots are keyed
     /// by model name.
     case noSlot = "no_slot"
@@ -31,36 +44,41 @@ public enum PromptCacheMissReason: String, Sendable {
     /// sequence a KV cache indexes by.
     case multimodal
 
-    /// The new token sequence shares no prefix at all with the cached one (position 0 already
-    /// differs) -- typically a system-prompt change or an unrelated conversation.
+    /// The new token sequence shares no prefix at all with any cached one (position 0 already
+    /// differs everywhere) -- typically a system-prompt change or an unrelated conversation.
+    /// Existing slots are left untouched, so the conversations they belong to stay warm.
     case mismatchAtZero = "mismatch_at_0"
 
-    /// The new token sequence shares a non-empty prefix with the cached one, but not the whole
-    /// cached prefix -- typically a mid-history edit. The shared prefix is still reused (causal
-    /// attention means cache state at position i depends only on tokens[0..<i], so this remains
-    /// exact), this reason exists purely to flag that the reuse was partial.
+    /// The new token sequence shares a non-empty prefix with the best cached one, but not that
+    /// slot's whole cached prefix -- a mid-history edit, or a different conversation that merely
+    /// shares an opening (chat-template preamble, common system prompt). The shared prefix is
+    /// still reused (causal attention means cache state at position i depends only on
+    /// tokens[0..<i], so this remains exact) on a *copy* of the slot's cache, leaving the slot
+    /// itself in place for its own conversation's next turn; this reason exists purely to flag
+    /// that the reuse was partial.
     case partialMismatch = "partial_mismatch"
 
-    /// The cached `KVCache` has rotated (a `RotatingKVCache` at or past `maxSize`) or is
-    /// otherwise not trimmable; its layout no longer corresponds to a simple prefix of the
-    /// original sequence, so it cannot be reused at all.
+    /// Every candidate slot's `KVCache` has rotated (a `RotatingKVCache` at or past `maxSize`)
+    /// or is otherwise not trimmable; its layout no longer corresponds to a simple prefix of the
+    /// original sequence, so it cannot be reused at all. Rotated slots are dropped on discovery.
     case rotated
 
-    /// The slot exists but was built with a different `PromptCacheKVConfig` than this request
-    /// wants -- `maxKVSize`, `kvBits`, `kvGroupSize`, or `quantizedKVStart` differs.
+    /// Slots exist for this model, but all were built with a different `PromptCacheKVConfig`
+    /// than this request wants -- `maxKVSize`, `kvBits`, `kvGroupSize`, or `quantizedKVStart`
+    /// differs.
     case kvConfigChanged = "kv_config_changed"
 
-    /// This request's `PromptCacheEpoch` (captured at `checkout`, or at `currentEpoch` on a
-    /// miss) no longer matched the store's current epoch by the time the request tried to
-    /// check its slot back in -- `drop(modelName:)` or `dropAll()` ran while this request's
-    /// generation was still in flight. The freshly-built or reused-and-trimmed cache this
-    /// request produced is discarded rather than resurrecting state the store had already
-    /// invalidated (see `PromptCacheEpoch`).
+    /// This request's `PromptCacheEpoch` (captured at lookup, or at `currentEpoch` on a miss) no
+    /// longer matched the store's current epoch by the time the request tried to check its slot
+    /// back in -- `drop(modelName:)` or `dropAll()` ran while this request's generation was
+    /// still in flight. The freshly-built or reused-and-trimmed cache this request produced is
+    /// discarded rather than resurrecting state the store had already invalidated (see
+    /// `PromptCacheEpoch`).
     case invalidated
 
-    /// A cache hit whose reuse would need `FullHistoryLogitProcessor` (a penalty processor is
-    /// configured, so the wrapper must re-prime it with the full history) together with a
-    /// caller-requested quantized KV cache (`GenerateParameters.kvBits != nil`). The
+    /// A cache hit whose reuse would need `FullHistoryLogitProcessor` (a penalty and/or DRY
+    /// processor is configured, so the wrapper must re-prime it with the full history) together
+    /// with a caller-requested quantized KV cache (`GenerateParameters.kvBits != nil`). The
     /// `TokenIterator` overload that accepts a custom processor hardcodes
     /// `kvBits: nil`/`kvGroupSize: 64`/`quantizedKVStart: 0` and cannot be told otherwise --
     /// those are internal `let`s, set only by the sibling initializer that derives them from
@@ -71,10 +89,24 @@ public enum PromptCacheMissReason: String, Sendable {
     case kvQuantizationUnsupported = "kv_quantization_unsupported"
 }
 
+// MARK: - PromptCacheHitSource
+
+/// Which layer served a `.reuse` resolution -- the in-memory L1 slots (`PromptCacheStore`) or the
+/// on-disk L2 checkpoint (`DiskPromptCacheStore`, consulted only after an L1 `no_slot` miss). Kept
+/// as a field on `PromptCacheResolution.reuse` rather than a distinct miss-reason-style taxonomy,
+/// since a disk hit is otherwise classified exactly like a memory hit (same `matchedLength`/
+/// `reason` semantics) -- this is purely a diagnosability tag for the metrics log, so a
+/// silently-disk-served request is distinguishable from an in-memory one without changing what
+/// "hit" or "partial" mean.
+public enum PromptCacheHitSource: String, Sendable {
+    case memory
+    case disk
+}
+
 // MARK: - PromptCacheEpoch
 
-/// A snapshot of `PromptCacheStore`'s invalidation counters, captured up front (at `checkout` on
-/// a reuse attempt, or at `currentEpoch` on a miss) and re-checked at `checkin`.
+/// A snapshot of `PromptCacheStore`'s invalidation counters, captured up front (at the lookup that
+/// produced a `.reuse`, or at `currentEpoch` on a miss) and re-checked at `checkin`.
 ///
 /// This closes the race described on `ModelPool.clearCache()`'s call to `PromptCacheStore
 /// .shared.dropAll()`: `ModelPool.run` suspends while an inference is in flight, so
@@ -84,11 +116,6 @@ public enum PromptCacheMissReason: String, Sendable {
 /// had already dropped, undoing the clear/remove and leaking the resurrected slot's KV memory
 /// forever. `checkin` only stores when the token presented still equals the store's current one;
 /// otherwise the slot the caller built is simply discarded.
-///
-/// This is a supplement to, not a replacement for, the checkout-is-destructive discipline
-/// documented on `PromptCacheStore` itself: checkout still atomically removes a slot so at most
-/// one caller ever owns it, and the epoch only guards the additional window where the store was
-/// mutated *while* that caller held the slot (or, on a miss, before it wrote a fresh one back).
 public struct PromptCacheEpoch: Equatable, Sendable {
     fileprivate let global: UInt64
     fileprivate let perModel: UInt64
@@ -104,16 +131,22 @@ enum PromptCacheResolution: @unchecked Sendable {
     /// Reuse the cache starting at `matchedLength` tokens in (already capped so the caller has
     /// at least one suffix token to feed the `TokenIterator`, and already trimmed to that
     /// offset). `reason` is `.partialMismatch` when the match was shorter than the entire
-    /// cached prefix, `nil` for a clean full-prefix hit (a plain append). `epoch` is the token
-    /// captured at the `checkout` that produced this slot -- carried by the caller all the way
-    /// through generation and presented back to `checkin`.
-    case reuse(matchedLength: Int, cache: [KVCache], reason: PromptCacheMissReason?, epoch: PromptCacheEpoch)
+    /// cached prefix, `nil` for a clean full-prefix hit (a plain append). `source` says which
+    /// layer served it -- see `PromptCacheHitSource`. `epoch` is the token captured atomically
+    /// with the lookup that produced this slot -- carried by the caller all the way through
+    /// generation and presented back to `checkin`.
+    case reuse(
+        matchedLength: Int,
+        cache: [KVCache],
+        reason: PromptCacheMissReason?,
+        source: PromptCacheHitSource,
+        epoch: PromptCacheEpoch
+    )
 
     /// No reuse at all; the caller must prefill the full prompt. `epoch` is `nil` for
     /// `.disabled`/`.multimodal`, which never touch the store at all (nothing will ever be
-    /// checked in for this request), and otherwise the token from `currentEpoch(modelName:)`
-    /// (`.noSlot`) or from the checkout that was attempted and rejected (`.kvConfigChanged`,
-    /// `.rotated`, `.mismatchAtZero`) -- in every case, captured before generation starts.
+    /// checked in for this request), and otherwise the token captured before generation starts
+    /// -- in every other case.
     case miss(reason: PromptCacheMissReason, epoch: PromptCacheEpoch?)
 }
 
@@ -126,10 +159,9 @@ enum PromptCacheResolution: @unchecked Sendable {
 /// whether the token prefix matches: `maxKVSize` selects `RotatingKVCache` vs `KVCacheSimple` (and
 /// its window size), while `kvBits`/`kvGroupSize`/`quantizedKVStart` select whether/when the
 /// cache gets transparently swapped for a `QuantizedKVCache` mid-generation (see
-/// `maybeQuantizeKVCache`). Compared as a whole struct in `resolvePromptCacheReuse` so a change to
-/// any one field -- not just `maxKVSize` -- correctly forces a `.kvConfigChanged` miss rather than
-/// reusing a cache whose layout no longer matches what this request's `GenerateParameters` asked
-/// for.
+/// `maybeQuantizeKVCache`). Compared as a whole struct so a change to any one field -- not just
+/// `maxKVSize` -- correctly forces a `.kvConfigChanged` miss rather than reusing a cache whose
+/// layout no longer matches what this request's `GenerateParameters` asked for.
 public struct PromptCacheKVConfig: Equatable, Sendable {
     public var maxKVSize: Int
     public var kvBits: Int?
@@ -159,14 +191,16 @@ public struct PromptCacheKVConfig: Equatable, Sendable {
 
 // MARK: - PromptCacheSlot
 
-/// One model's cached prompt/KV state: the exact token sequence the cache represents, the live
+/// One cached prompt/KV state: the exact token sequence the cache represents, the live
 /// `KVCache` layers (one per model layer), and the `PromptCacheKVConfig` the cache was built with
 /// (a mismatch there means the stored layers are the wrong shape/layout, so the cache cannot be
 /// reused as-is even if the tokens match).
 ///
 /// `@unchecked Sendable`: `KVCache` is a mutable, non-Sendable MLX type. Safety comes from
-/// `PromptCacheStore`'s checkout discipline, not from the type system -- a slot has exactly one
-/// owner at a time (see `PromptCacheStore`).
+/// `PromptCacheStore`'s ownership discipline, not from the type system -- the cache
+/// `takeBestMatch` hands out has exactly one owner (the requesting generation): a full-prefix
+/// match transfers the slot's own cache out of the store, and a partial match hands out an
+/// independent `copy()` while the slot's own cache never leaves (see `PromptCacheStore`).
 public struct PromptCacheSlot: @unchecked Sendable {
     public var tokens: [Int]
     public var cache: [KVCache]
@@ -179,96 +213,163 @@ public struct PromptCacheSlot: @unchecked Sendable {
     }
 }
 
+// MARK: - PromptCacheBestMatch
+
+/// The atomic outcome of `PromptCacheStore.takeBestMatch` -- either a usable cache (with
+/// exclusive ownership, see `PromptCacheSlot`'s ownership note) or which kind of nothing was
+/// found, in enough detail for `resolvePromptCacheReuse` to map onto the public miss taxonomy.
+/// Every case carries the `PromptCacheEpoch` in force at the instant of the lookup -- captured
+/// under the same lock as the slot mutation/inspection, never as a separate read afterward (see
+/// `PromptCacheEpoch`).
+enum PromptCacheBestMatch: @unchecked Sendable {
+    /// The model has no slots at all.
+    case noSlots(epoch: PromptCacheEpoch)
+
+    /// Slots exist, but none was built with the requested `PromptCacheKVConfig`.
+    case kvConfigMismatch(epoch: PromptCacheEpoch)
+
+    /// Config-matching slots existed but every one had rotated (all were dropped -- a rotated
+    /// cache can never serve again). Should be unreachable, since `checkin` refuses rotated
+    /// caches; kept per the design's assert-don't-assume rotation guard.
+    case rotatedOnly(epoch: PromptCacheEpoch)
+
+    /// Usable slots exist, but the best common prefix with any of them is empty. The slots are
+    /// left untouched.
+    case noPrefixMatch(epoch: PromptCacheEpoch)
+
+    /// A usable slot matched. `isPartial` means `matchedLength < cachedTokenCount` (the slot
+    /// stayed in the store and `cache` is an independent copy); a full match transfers the
+    /// slot's own cache and removes the slot (the caller's eventual `checkin` supersedes it).
+    case matched(cache: [KVCache], matchedLength: Int, cachedTokenCount: Int, isPartial: Bool, epoch: PromptCacheEpoch)
+}
+
 // MARK: - PromptCacheStore
 
-/// One prompt/KV-cache slot per model name, with checkout semantics: `checkout` atomically
-/// removes and returns a model's slot, so the caller has exclusive ownership of it until it
-/// explicitly `checkin`s it. This makes the cancellation-safe lifecycle free -- a caller that
-/// hits an error, is cancelled, or decides the resulting cache is unusable (rotated, etc.)
-/// simply never calls `checkin`, and the slot stays absent. There is no separate "invalidate"
-/// step and no way to leave a half-written slot behind: the slot the caller checked out is
-/// already gone from the store the moment `checkout` returns it.
+/// A small per-model LRU of prompt/KV-cache slots (see `PromptCacheConfig.slotsPerModel`; default
+/// 2), so two prompt families on the same model -- a conversation and a background utility job,
+/// or two interleaved conversations -- each keep their own prefix warm instead of evicting each
+/// other every request.
+///
+/// Ownership discipline (what makes cancellation safety free): the cache `takeBestMatch` returns
+/// is exclusively the caller's. On a full-prefix match the slot is atomically removed as its
+/// cache is handed out, so a caller that hits an error, is cancelled, or decides the resulting
+/// cache is unusable simply never calls `checkin`, and the slot stays absent -- there is no way
+/// to leave a half-written slot behind. On a partial match the caller gets an independent
+/// `KVCache.copy()` and the slot itself never leaves the store, so an abort costs nothing at all
+/// (MLX's functional update semantics guarantee mutations through the copy never alias the
+/// original). Other slots are never disturbed by either kind of lookup.
+///
+/// Epoch-versioned invalidation supplements that ownership discipline for the one gap it does not
+/// close on its own: `ModelPool.run` suspends while an inference is in flight, so
+/// `clearCache()`/`remove(modelName:)` can run -- and drop this model's slots -- while a
+/// still-running generation already holds (or is about to build) a slot for it. `checkin` only
+/// stores when the `PromptCacheEpoch` presented still matches; see `PromptCacheEpoch`.
 ///
 /// Access is a simple mutex rather than an actor: `ModelPool.run` already serializes inference
 /// per model name, so contention is not expected, but the store itself makes no assumption
-/// about that -- `checkout`/`checkin`/`drop` are individually atomic regardless, and the epoch
-/// counters live under the same lock as the slots so "is this token still current" and "mutate
-/// the slots" can never observe each other torn.
+/// about that -- `takeBestMatch`/`checkin`/`drop` are individually atomic regardless, and the
+/// epoch counters live under the same lock as the slots so "is this token still current" and
+/// "mutate the slots" can never observe each other torn.
 public final class PromptCacheStore: Sendable {
     // MARK: Lifecycle
 
-    public init() {}
+    /// - Parameter slotsPerModel: fixed slot cap for this instance, or `nil` (the default and
+    ///   the production configuration) to read `PromptCacheConfig.slotsPerModel` on every
+    ///   `checkin` -- the same read-per-use pattern `PromptCacheConfig.isEnabled` uses, so tests
+    ///   can pin a cap without mutating process env. Clamped to at least 1 either way.
+    public init(slotsPerModel: Int? = nil) {
+        self.slotsPerModelOverride = slotsPerModel
+    }
 
     // MARK: Public
 
-    public static let shared: PromptCacheStore = .init()
+    public static let shared = PromptCacheStore()
 
-    /// Removes and returns the slot for `modelName`, if any, together with the `PromptCacheEpoch`
-    /// in force at that same instant -- see the checkout-semantics note on the type itself, and
-    /// `PromptCacheEpoch`'s doc comment for why the epoch has to be captured atomically with the
-    /// removal rather than read separately afterward.
-    public func checkout(modelName: String) -> (slot: PromptCacheSlot, epoch: PromptCacheEpoch)? {
-        let (slot, epoch) = checkoutOrCurrentEpoch(modelName: modelName)
-        guard let slot else {
-            return nil
-        }
-
-        return (slot, epoch)
-    }
-
-    /// Checks a slot out if there is one, and reports the `PromptCacheEpoch` in force either way
-    /// -- both under a single acquisition of the lock.
-    ///
-    /// The atomicity is the point. Reading the epoch in a second, separate call after a checkout
-    /// that found nothing would leave a window in which `dropAll()` lands between the two: the
-    /// caller would then capture the *post*-drop epoch, its later `checkin` would be accepted,
-    /// and the slot it built while holding a container that `clearCache()` has since evicted
-    /// would survive the clear -- which is the very resurrection `PromptCacheEpoch` exists to
-    /// prevent, just through a narrower window.
-    public func checkoutOrCurrentEpoch(modelName: String) -> (slot: PromptCacheSlot?, epoch: PromptCacheEpoch) {
+    /// Non-destructive snapshot of a model's slots in most-recently-used-first order, for
+    /// diagnostics and tests -- does not affect recency or ownership.
+    public func peek(modelName: String) -> [PromptCacheSlot] {
         state.withLock { state in
-            (state.slots.removeValue(forKey: modelName), state.currentEpoch(modelName: modelName))
+            (state.slots[modelName] ?? [])
+                .sorted { $0.lastUsed > $1.lastUsed }
+                .map(\.slot)
         }
     }
 
     /// The `PromptCacheEpoch` in force for `modelName` right now, without touching any slot --
-    /// for the miss path, where `checkout` found nothing to remove but a slot will still be
-    /// written back at the end of generation, so a token still has to be captured before that
-    /// generation starts.
+    /// for the disabled/multimodal miss paths, which never call `takeBestMatch` at all but must
+    /// still capture nothing (they pass `epoch: nil` and never check in) and for tests.
     public func currentEpoch(modelName: String) -> PromptCacheEpoch {
         state.withLock { $0.currentEpoch(modelName: modelName) }
     }
 
-    /// Non-destructive lookup of a model's slot, for diagnostics and tests -- does not affect
-    /// checkout state (unlike `checkout`, this does not remove the slot).
-    public func peek(modelName: String) -> PromptCacheSlot? {
-        state.withLock { $0.slots[modelName] }
-    }
-
-    /// Stores `slot` for `modelName`, checking it back in after clean completion, but only if
-    /// `epoch` still equals the store's current epoch for `modelName`. A mismatch means
-    /// `drop(modelName:)` or `dropAll()` ran while this slot's generation was in flight; the
-    /// slot is dropped on the floor instead (which also releases its KV arrays) rather than
-    /// resurrecting state the store had already invalidated. Returns whether the slot was
-    /// actually stored, so the caller can log a rejection for diagnosability.
+    /// Stores `slot` for `modelName` after a clean completion, but only if `epoch` still equals
+    /// the store's current epoch for `modelName` -- a mismatch means `drop(modelName:)` or
+    /// `dropAll()` ran while this slot's generation was in flight, so the slot is dropped on the
+    /// floor (releasing its KV arrays) rather than resurrecting state the store had already
+    /// invalidated. Updates recency and evicts the least-recently-used slot(s) beyond the
+    /// per-model cap. Rotation is the *caller's* store-side concern
+    /// (`ModelRunner.storePromptCacheIfReusable` never checks a rotated cache in), and
+    /// `takeBestMatch` re-verifies on the way out regardless.
+    ///
+    /// Redundant entries are collapsed rather than duplicated: if an existing same-config slot's
+    /// tokens already cover `slot.tokens` as a prefix (e.g. a verbatim replay of an older,
+    /// shorter prompt was served from a partial match of the longer slot), the longer slot is
+    /// simply touched and `slot` is not inserted -- it could never serve a request the existing
+    /// one couldn't. Conversely, any existing slot whose tokens are a prefix of `slot.tokens` is
+    /// superseded and removed.
+    ///
+    /// Returns whether the slot was actually stored, so the caller can log a rejection (and skip
+    /// scheduling a disk checkpoint) for diagnosability.
     @discardableResult
     public func checkin(modelName: String, slot: PromptCacheSlot, epoch: PromptCacheEpoch) -> Bool {
-        state.withLock { state in
+        let cap = max(1, slotsPerModelOverride ?? PromptCacheConfig.slotsPerModel)
+        let (stored, ramLogLine): (Bool, String?) = state.withLock { state in
             guard state.currentEpoch(modelName: modelName) == epoch else {
-                return false
+                return (false, nil)
             }
 
-            state.slots[modelName] = slot
-            return true
+            state.tick += 1
+            var entries = state.slots[modelName] ?? []
+
+            if let coveringIndex = entries.firstIndex(where: { entry in
+                entry.slot.kvConfig == slot.kvConfig
+                    && promptCacheLongestCommonPrefix(entry.slot.tokens, slot.tokens) == slot.tokens.count
+            }) {
+                entries[coveringIndex].lastUsed = state.tick
+                state.slots[modelName] = entries
+                return (true, nil)
+            }
+
+            entries.removeAll { entry in
+                entry.slot.kvConfig == slot.kvConfig
+                    && promptCacheLongestCommonPrefix(entry.slot.tokens, slot.tokens) == entry.slot.tokens.count
+            }
+            entries.append(Entry(slot: slot, lastUsed: state.tick))
+            while entries.count > cap {
+                if let oldestIndex = entries.indices.min(by: { entries[$0].lastUsed < entries[$1].lastUsed }) {
+                    entries.remove(at: oldestIndex)
+                }
+            }
+            state.slots[modelName] = entries
+
+            guard !state.ramLoggedModels.contains(modelName) else {
+                return (true, nil)
+            }
+            state.ramLoggedModels.insert(modelName)
+            return (true, Self.ramBoundDescription(modelName: modelName, slot: slot, cap: cap))
         }
+        if let ramLogLine {
+            promptCacheStoreLogger.info("\(ramLogLine, privacy: .public)")
+        }
+        return stored
     }
 
-    /// Drops any slot for `modelName` and bumps that model's epoch -- used on model eviction and
-    /// under memory pressure, where the cache's underlying weights/buffers are going away
-    /// regardless of the slot's content, and available for explicit invalidation elsewhere. The
+    /// Drops every slot for `modelName` and bumps that model's epoch -- used on model eviction
+    /// and under memory pressure, where the cache's underlying weights/buffers are going away
+    /// regardless of the slots' content, and available for explicit invalidation elsewhere. The
     /// epoch bump happens unconditionally, even when no slot is currently present, so a
-    /// generation that is mid-flight for this model right now (and so already checked its slot
-    /// out, or never found one) is still correctly invalidated when it tries to check in later.
+    /// generation that is mid-flight for this model right now is still correctly invalidated
+    /// when it tries to check in later.
     public func drop(modelName: String) {
         state.withLock { state in
             _ = state.slots.removeValue(forKey: modelName)
@@ -276,10 +377,9 @@ public final class PromptCacheStore: Sendable {
         }
     }
 
-    /// Drops every slot and bumps the global epoch -- used when the whole model cache is
-    /// cleared. Per-model epoch counters are left untouched (bumping the global epoch already
-    /// invalidates every model), and are never reset by this call either -- see `State
-    /// .modelEpochs`.
+    /// Drops every slot for every model and bumps the global epoch -- used when the whole model
+    /// cache is cleared. Per-model epoch counters are left untouched (bumping the global epoch
+    /// already invalidates every model), and are never reset by this call either.
     public func dropAll() {
         state.withLock { state in
             state.slots.removeAll()
@@ -287,16 +387,93 @@ public final class PromptCacheStore: Sendable {
         }
     }
 
+    // MARK: Internal
+
+    /// Atomically finds the usable slot with the longest common token-prefix with `newTokens`
+    /// (ties broken by recency) and hands out a cache for it -- the slot's own cache on a
+    /// full-prefix match (removing the slot; the caller's `checkin` supersedes it), an
+    /// independent `copy()` on a partial one (the slot stays, and is touched as recently used).
+    /// Slots that can never serve again (rotated) are dropped on discovery; everything else is
+    /// left exactly as it was, whatever the outcome -- a lookup must never cost an unrelated
+    /// conversation its warm prefix. The epoch returned in every case is captured under the same
+    /// lock as the rest of the decision (see `PromptCacheEpoch`).
+    func takeBestMatch(modelName: String, newTokens: [Int], kvConfig: PromptCacheKVConfig) -> PromptCacheBestMatch {
+        state.withLock { state in
+            let epoch = state.currentEpoch(modelName: modelName)
+            guard var entries = state.slots[modelName], !entries.isEmpty else {
+                return .noSlots(epoch: epoch)
+            }
+            guard entries.contains(where: { $0.slot.kvConfig == kvConfig }) else {
+                return .kvConfigMismatch(epoch: epoch)
+            }
+
+            entries.removeAll { entry in
+                entry.slot.kvConfig == kvConfig && !promptCacheIsReusable(entry.slot.cache)
+            }
+            state.slots[modelName] = entries
+            guard entries.contains(where: { $0.slot.kvConfig == kvConfig }) else {
+                return .rotatedOnly(epoch: epoch)
+            }
+
+            var bestIndex: Int?
+            var bestMatched = 0
+            for index in entries.indices where entries[index].slot.kvConfig == kvConfig {
+                let matched = promptCacheLongestCommonPrefix(entries[index].slot.tokens, newTokens)
+                if matched > bestMatched
+                    || (matched == bestMatched && matched > 0
+                        && entries[index].lastUsed > entries[bestIndex!].lastUsed)
+                {
+                    bestIndex = index
+                    bestMatched = matched
+                }
+            }
+            guard let bestIndex, bestMatched > 0 else {
+                return .noPrefixMatch(epoch: epoch)
+            }
+
+            let best = entries[bestIndex]
+            state.tick += 1
+            if bestMatched == best.slot.tokens.count {
+                entries.remove(at: bestIndex)
+                state.slots[modelName] = entries
+                return .matched(
+                    cache: best.slot.cache,
+                    matchedLength: bestMatched,
+                    cachedTokenCount: best.slot.tokens.count,
+                    isPartial: false,
+                    epoch: epoch
+                )
+            }
+
+            entries[bestIndex].lastUsed = state.tick
+            state.slots[modelName] = entries
+            return .matched(
+                cache: best.slot.cache.map { $0.copy() },
+                matchedLength: bestMatched,
+                cachedTokenCount: best.slot.tokens.count,
+                isPartial: true,
+                epoch: epoch
+            )
+        }
+    }
+
     // MARK: Private
+
+    private struct Entry {
+        var slot: PromptCacheSlot
+        var lastUsed: UInt64
+    }
 
     /// Bundles the slots with the epoch counters that guard them so both live under one lock.
     private struct State {
-        var slots: [String: PromptCacheSlot] = [:]
+        var slots: [String: [Entry]] = [:]
+        var tick: UInt64 = 0
+        var ramLoggedModels: Set<String> = []
 
         /// Per-model invalidation counters, bumped by `drop(modelName:)`. Deliberately **not**
-        /// cleared when a model's slot is removed (by `checkout`, `drop`, or eviction) -- a model
-        /// with no live slot right now must still correctly invalidate a write-back a past
-        /// generation for that model is about to attempt.
+        /// cleared when a model's slots are removed -- a model with no live slot right now must
+        /// still correctly invalidate a write-back a past generation for that model is about to
+        /// attempt.
         var modelEpochs: [String: UInt64] = [:]
 
         /// Global invalidation counter, bumped by `dropAll()`.
@@ -307,7 +484,33 @@ public final class PromptCacheStore: Sendable {
         }
     }
 
-    private let state: Mutex<State> = .init(State())
+    private let state = Mutex<State>(State())
+    private let slotsPerModelOverride: Int?
+
+    /// The per-model RAM bound, measured from the first real slot rather than estimated from
+    /// model config (the per-token KV size isn't knowable until a model has actually produced
+    /// cache state): N slots x maxKVSize tokens x measured bytes/token. Logged once per model;
+    /// `serve` prints the formula and slot count at startup. `nbytes` is shape metadata -- this
+    /// never forces an MLX eval.
+    private static func ramBoundDescription(modelName: String, slot: PromptCacheSlot, cap: Int) -> String? {
+        let tokenCount = slot.tokens.count
+        guard tokenCount > 0 else {
+            return nil
+        }
+        let stateBytes = slot.cache.reduce(0) { sum, layer in
+            sum + layer.state.reduce(0) { $0 + $1.nbytes }
+        }
+        guard stateBytes > 0 else {
+            return nil
+        }
+        let perTokenBytes = stateBytes / tokenCount
+        let boundBytes = cap * slot.kvConfig.maxKVSize * perTokenBytes
+        let boundMiB = Double(boundBytes) / (1024 * 1024)
+        return String(
+            format: "prompt_cache ram_bound model=%@ slots=%d per_token_kv_bytes=%d max_cached_tokens=%d bound=%.0f MiB",
+            modelName, cap, perTokenBytes, slot.kvConfig.maxKVSize, boundMiB
+        )
+    }
 }
 
 // MARK: - Pure helpers (free functions for direct unit testing via @testable import)
@@ -331,7 +534,6 @@ func promptCacheLayerIsReusable(_ layer: KVCache) -> Bool {
     guard layer.isTrimmable else {
         return false
     }
-
     if let maxSize = layer.maxSize {
         return layer.offset < maxSize
     }
@@ -340,16 +542,19 @@ func promptCacheLayerIsReusable(_ layer: KVCache) -> Bool {
 
 /// Whether every layer of a cache can still be trimmed and reused.
 func promptCacheIsReusable(_ cache: [KVCache]) -> Bool {
-    cache.isEmpty == false && cache.allSatisfy(promptCacheLayerIsReusable)
+    !cache.isEmpty && cache.allSatisfy(promptCacheLayerIsReusable)
 }
 
-/// Resolves whether `newTokens` can reuse `store`'s slot for `modelName`, checking the slot out
-/// of the store in the process whenever one exists and is even considered (see the type docs on
-/// `PromptCacheStore` for why not checking a considered-but-rejected slot back in is sufficient
-/// to invalidate it).
+/// Resolves whether `newTokens` can reuse any of `store`'s slots for `modelName`. A full-prefix
+/// match takes ownership of that slot's cache (removing the slot; the caller's eventual `checkin`
+/// supersedes it -- and an aborted caller simply never checks in, per the store's ownership
+/// discipline). A partial match generates on an independent copy and the matched slot stays warm
+/// for its own conversation. Every other slot is untouched in all cases, so a lookup can never
+/// cost an unrelated conversation its cached prefix.
 ///
-/// `hasMediaInput` and `!enabled` short-circuit before any checkout, so a multimodal or
-/// cache-disabled request never disturbs a slot a later, ordinary request could still use.
+/// `hasMediaInput` and `!enabled` short-circuit before the store is consulted at all, so a
+/// multimodal or cache-disabled request never disturbs any slot, and capture no epoch (nothing
+/// will ever be checked in for these).
 func resolvePromptCacheReuse(
     enabled: Bool,
     hasMediaInput: Bool,
@@ -361,36 +566,28 @@ func resolvePromptCacheReuse(
     guard enabled else {
         return .miss(reason: .disabled, epoch: nil)
     }
-    guard hasMediaInput == false else {
+    guard !hasMediaInput else {
         return .miss(reason: .multimodal, epoch: nil)
     }
 
-    // Nothing may be checked out here, but a fresh cache will still be built and written back at
-    // the end of generation, so the token it will need is captured now -- in the same locked
-    // step as the checkout attempt, never as a separate read afterward.
-    let (checkedOutSlot, epoch) = store.checkoutOrCurrentEpoch(modelName: modelName)
-    guard let slot = checkedOutSlot else {
+    switch store.takeBestMatch(modelName: modelName, newTokens: newTokens, kvConfig: kvConfig) {
+    case let .noSlots(epoch):
         return .miss(reason: .noSlot, epoch: epoch)
-    }
-    guard slot.kvConfig == kvConfig else {
+    case let .kvConfigMismatch(epoch):
         return .miss(reason: .kvConfigChanged, epoch: epoch)
-    }
-    guard promptCacheIsReusable(slot.cache) else {
+    case let .rotatedOnly(epoch):
         return .miss(reason: .rotated, epoch: epoch)
-    }
-
-    let matched = promptCacheLongestCommonPrefix(slot.tokens, newTokens)
-    guard matched > 0 else {
+    case let .noPrefixMatch(epoch):
         return .miss(reason: .mismatchAtZero, epoch: epoch)
+    case let .matched(cache, matchedLength, _, isPartial, epoch):
+        // The TokenIterator needs at least one prompt token to prime the pump, so a full-prefix
+        // match (matchedLength == newTokens.count) still leaves the last token to be fed as the
+        // suffix.
+        let trimTarget = min(matchedLength, max(newTokens.count - 1, 0))
+        for layer in cache {
+            layer.trim(layer.offset - trimTarget)
+        }
+        let reason: PromptCacheMissReason? = isPartial ? .partialMismatch : nil
+        return .reuse(matchedLength: trimTarget, cache: cache, reason: reason, source: .memory, epoch: epoch)
     }
-
-    // The TokenIterator needs at least one prompt token to prime the pump, so a full-prefix
-    // match (matched == newTokens.count) still leaves the last token to be fed as the suffix.
-    let trimTarget = min(matched, max(newTokens.count - 1, 0))
-    for layer in slot.cache {
-        layer.trim(layer.offset - trimTarget)
-    }
-
-    let reason: PromptCacheMissReason? = matched < slot.tokens.count ? .partialMismatch : nil
-    return .reuse(matchedLength: trimTarget, cache: slot.cache, reason: reason, epoch: epoch)
 }

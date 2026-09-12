@@ -217,6 +217,12 @@ public struct Message: Hashable, Codable, Sendable {
 // MARK: - GenerationOptions
 
 public struct GenerationOptions: Hashable, Codable, Sendable {
+    /// llama.cpp's DRY default sequence breakers (newline, colon, double quote, asterisk).
+    /// Duplicated here as a plain `[String]` literal -- rather than referenced from
+    /// `SwamaKit.DRYParameters.defaultSequenceBreakers` -- because `SwamaCore` depends only on
+    /// `SwamaRuntime`, never on `SwamaKit`; keep the two literals in sync if either changes.
+    public static let defaultDrySequenceBreakers = ["\n", ":", "\"", "*"]
+
     public init(
         maxTokens: Int? = nil,
         temperature: Float = 0.6,
@@ -229,6 +235,11 @@ public struct GenerationOptions: Hashable, Codable, Sendable {
         presenceContextSize: Int = 20,
         frequencyPenalty: Float? = nil,
         frequencyContextSize: Int = 20,
+        dryMultiplier: Float? = nil,
+        dryBase: Float = 1.75,
+        dryAllowedLength: Int = 2,
+        dryPenaltyLastN: Int = -1,
+        drySequenceBreakers: [String] = GenerationOptions.defaultDrySequenceBreakers,
         seed: UInt64? = nil,
         contextLimit: Int? = nil
     ) {
@@ -243,6 +254,11 @@ public struct GenerationOptions: Hashable, Codable, Sendable {
         self.presenceContextSize = presenceContextSize
         self.frequencyPenalty = frequencyPenalty
         self.frequencyContextSize = frequencyContextSize
+        self.dryMultiplier = dryMultiplier
+        self.dryBase = dryBase
+        self.dryAllowedLength = dryAllowedLength
+        self.dryPenaltyLastN = dryPenaltyLastN
+        self.drySequenceBreakers = drySequenceBreakers
         self.seed = seed
         self.contextLimit = contextLimit
     }
@@ -258,6 +274,14 @@ public struct GenerationOptions: Hashable, Codable, Sendable {
     public var presenceContextSize: Int
     public var frequencyPenalty: Float?
     public var frequencyContextSize: Int
+    /// DRY (Don't Repeat Yourself) sequence-repetition sampler, using llama.cpp's names and
+    /// defaults -- see `SwamaKit.DRYParameters`. `nil` (the default) means DRY is fully inert;
+    /// it is strictly opt-in per request.
+    public var dryMultiplier: Float?
+    public var dryBase: Float
+    public var dryAllowedLength: Int
+    public var dryPenaltyLastN: Int
+    public var drySequenceBreakers: [String]
     public var seed: UInt64?
     public var contextLimit: Int?
 }

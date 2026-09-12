@@ -333,7 +333,7 @@ struct PromptCacheReuseClassificationTests {
             newTokens: newTokens, kvConfig: PromptCacheKVConfig(maxKVSize: 4096), store: store
         )
 
-        guard case let .reuse(matchedLength, reusedCache, reason, _) = decision else {
+        guard case let .reuse(matchedLength, reusedCache, reason, _, _) = decision else {
             Issue.record("expected .reuse, got \(decision)")
             return
         }
@@ -341,7 +341,7 @@ struct PromptCacheReuseClassificationTests {
         #expect(matchedLength == previousTokens.count)
         #expect(reason == nil)
         #expect(reusedCache[0].offset == previousTokens.count)
-        #expect(store.checkout(modelName: modelName) == nil, "slot must be consumed by checkout")
+        #expect(store.peek(modelName: modelName).isEmpty, "slot must be consumed by the full-prefix match")
     }
 
     @Test func partialMismatchOnMidHistoryEditStillReusesTheSharedPrefix() {
@@ -364,7 +364,7 @@ struct PromptCacheReuseClassificationTests {
             newTokens: editedTokens, kvConfig: PromptCacheKVConfig(maxKVSize: 4096), store: store
         )
 
-        guard case let .reuse(matchedLength, _, reason, _) = decision else {
+        guard case let .reuse(matchedLength, _, reason, _, _) = decision else {
             Issue.record("expected .reuse (partial), got \(decision)")
             return
         }
@@ -417,7 +417,7 @@ struct PromptCacheReuseClassificationTests {
             newTokens: previousTokens, kvConfig: PromptCacheKVConfig(maxKVSize: 4096), store: store
         )
 
-        guard case let .reuse(matchedLength, reusedCache, reason, _) = decision else {
+        guard case let .reuse(matchedLength, reusedCache, reason, _, _) = decision else {
             Issue.record("expected .reuse, got \(decision)")
             return
         }
@@ -457,7 +457,7 @@ struct PromptCacheReuseClassificationTests {
         }
 
         #expect(reason == .rotated)
-        #expect(store.checkout(modelName: modelName) == nil, "rotated slot must be dropped, not reused")
+        #expect(store.peek(modelName: modelName).isEmpty, "rotated slot must be dropped, not reused")
     }
 
     @Test func kvConfigChangeIsAMiss() {
@@ -637,7 +637,7 @@ struct PromptCacheReuseClassificationTests {
         }
 
         #expect(reason == .disabled)
-        #expect(store.peek(modelName: modelName) != nil, "disabled must not disturb an existing slot")
+        #expect(!store.peek(modelName: modelName).isEmpty, "disabled must not disturb an existing slot")
     }
 
     @Test func multimodalNeverTouchesTheStore() {
@@ -662,7 +662,7 @@ struct PromptCacheReuseClassificationTests {
         }
 
         #expect(reason == .multimodal)
-        #expect(store.peek(modelName: modelName) != nil, "multimodal must not disturb an existing slot")
+        #expect(!store.peek(modelName: modelName).isEmpty, "multimodal must not disturb an existing slot")
     }
 }
 
@@ -692,29 +692,30 @@ struct PromptCacheStoreTests {
         )
 
         store.drop(modelName: "a")
-        #expect(store.peek(modelName: "a") == nil)
-        #expect(store.peek(modelName: "b") != nil)
+        #expect(store.peek(modelName: "a").isEmpty)
+        #expect(!store.peek(modelName: "b").isEmpty)
 
         store.dropAll()
-        #expect(store.peek(modelName: "b") == nil)
+        #expect(store.peek(modelName: "b").isEmpty)
     }
 
-    @Test func checkoutIsDestructiveButPeekIsNot() {
+    @Test func fullMatchTakeIsDestructiveButPeekIsNot() {
         let store = PromptCacheStore()
+        let tokens = [1, 2]
+        let kvConfig = PromptCacheKVConfig(maxKVSize: 100)
         store.checkin(
             modelName: "m",
-            slot: PromptCacheSlot(
-                tokens: [1, 2],
-                cache: [KVCacheSimple()],
-                kvConfig: PromptCacheKVConfig(maxKVSize: 100)
-            ),
+            slot: PromptCacheSlot(tokens: tokens, cache: [KVCacheSimple()], kvConfig: kvConfig),
             epoch: store.currentEpoch(modelName: "m")
         )
 
-        #expect(store.peek(modelName: "m") != nil)
-        #expect(store.peek(modelName: "m") != nil, "peek must not remove the slot")
-        #expect(store.checkout(modelName: "m") != nil)
-        #expect(store.peek(modelName: "m") == nil, "checkout must remove the slot")
+        #expect(!store.peek(modelName: "m").isEmpty)
+        #expect(!store.peek(modelName: "m").isEmpty, "peek must not remove the slot")
+        guard case .matched = store.takeBestMatch(modelName: "m", newTokens: tokens, kvConfig: kvConfig) else {
+            Issue.record("expected a full-prefix match")
+            return
+        }
+        #expect(store.peek(modelName: "m").isEmpty, "a full-prefix takeBestMatch must remove the slot")
     }
 
     @Test func dropBumpsThatModelsEpochEvenWithNoLiveSlotAndLeavesOtherModelsAlone() {
@@ -748,6 +749,22 @@ struct PromptCacheStoreTests {
     }
 }
 
+/// Test-only equivalent of the pre-LRU single-slot `checkout`: takes `modelName`'s slot out of
+/// the store via a guaranteed full-prefix match against its own tokens, returning it alongside
+/// the `PromptCacheEpoch` captured atomically with that removal -- for tests that need to hold a
+/// slot outside the store to simulate an in-flight generation racing a `drop`/`dropAll`. `nil` if
+/// there is no such slot (should not happen in these tests; callers still guard it).
+private func testTakeFullMatch(
+    _ store: PromptCacheStore, modelName: String, tokens: [Int], kvConfig: PromptCacheKVConfig
+) -> (slot: PromptCacheSlot, epoch: PromptCacheEpoch)? {
+    guard case let .matched(cache, matchedLength, cachedTokenCount, isPartial, epoch) = store.takeBestMatch(
+        modelName: modelName, newTokens: tokens, kvConfig: kvConfig
+    ), !isPartial, matchedLength == cachedTokenCount else {
+        return nil
+    }
+    return (PromptCacheSlot(tokens: tokens, cache: cache, kvConfig: kvConfig), epoch)
+}
+
 // MARK: - PromptCacheEpochInvalidationTests
 
 /// Covers the callout on `ModelPool.clearCache()`'s `PromptCacheStore.shared.dropAll()` call:
@@ -762,14 +779,14 @@ struct PromptCacheEpochInvalidationTests {
     @Test func checkinIsRejectedAfterDropAllEvenWithTheTokenCapturedAtCheckout() {
         let store = PromptCacheStore()
         let modelName = "model-dropall-race"
-        let slot = PromptCacheSlot(
-            tokens: [1, 2, 3],
-            cache: [KVCacheSimple()],
-            kvConfig: PromptCacheKVConfig(maxKVSize: 100)
-        )
+        let tokens = [1, 2, 3]
+        let kvConfig = PromptCacheKVConfig(maxKVSize: 100)
+        let slot = PromptCacheSlot(tokens: tokens, cache: [KVCacheSimple()], kvConfig: kvConfig)
         store.checkin(modelName: modelName, slot: slot, epoch: store.currentEpoch(modelName: modelName))
 
-        guard let (checkedOutSlot, epoch) = store.checkout(modelName: modelName) else {
+        guard let (checkedOutSlot, epoch) = testTakeFullMatch(
+            store, modelName: modelName, tokens: tokens, kvConfig: kvConfig
+        ) else {
             Issue.record("expected a slot to check out")
             return
         }
@@ -780,31 +797,30 @@ struct PromptCacheEpochInvalidationTests {
 
         let accepted = store.checkin(modelName: modelName, slot: checkedOutSlot, epoch: epoch)
         #expect(accepted == false, "checkin must be rejected once the global epoch has moved on")
-        #expect(store.peek(modelName: modelName) == nil, "a stale check-in must not resurrect a slot")
+        #expect(store.peek(modelName: modelName).isEmpty, "a stale check-in must not resurrect a slot")
     }
 
     @Test func checkinIsRejectedAfterDropOfThatModelButNotAfterDroppingAnotherModel() {
         let store = PromptCacheStore()
         let droppedModel = "model-dropped"
         let otherModel = "model-untouched"
-        let droppedSlot = PromptCacheSlot(
-            tokens: [1, 2],
-            cache: [KVCacheSimple()],
-            kvConfig: PromptCacheKVConfig(maxKVSize: 100)
-        )
-        let otherSlot = PromptCacheSlot(
-            tokens: [3, 4],
-            cache: [KVCacheSimple()],
-            kvConfig: PromptCacheKVConfig(maxKVSize: 100)
-        )
+        let droppedTokens = [1, 2]
+        let otherTokens = [3, 4]
+        let kvConfig = PromptCacheKVConfig(maxKVSize: 100)
+        let droppedSlot = PromptCacheSlot(tokens: droppedTokens, cache: [KVCacheSimple()], kvConfig: kvConfig)
+        let otherSlot = PromptCacheSlot(tokens: otherTokens, cache: [KVCacheSimple()], kvConfig: kvConfig)
         store.checkin(modelName: droppedModel, slot: droppedSlot, epoch: store.currentEpoch(modelName: droppedModel))
         store.checkin(modelName: otherModel, slot: otherSlot, epoch: store.currentEpoch(modelName: otherModel))
 
-        guard let (checkedOutDropped, droppedEpoch) = store.checkout(modelName: droppedModel) else {
+        guard let (checkedOutDropped, droppedEpoch) = testTakeFullMatch(
+            store, modelName: droppedModel, tokens: droppedTokens, kvConfig: kvConfig
+        ) else {
             Issue.record("expected \(droppedModel)'s slot to check out")
             return
         }
-        guard let (checkedOutOther, otherEpoch) = store.checkout(modelName: otherModel) else {
+        guard let (checkedOutOther, otherEpoch) = testTakeFullMatch(
+            store, modelName: otherModel, tokens: otherTokens, kvConfig: kvConfig
+        ) else {
             Issue.record("expected \(otherModel)'s slot to check out")
             return
         }
@@ -815,13 +831,13 @@ struct PromptCacheEpochInvalidationTests {
 
         let droppedAccepted = store.checkin(modelName: droppedModel, slot: checkedOutDropped, epoch: droppedEpoch)
         #expect(droppedAccepted == false, "checkin for the dropped model must be rejected")
-        #expect(store.peek(modelName: droppedModel) == nil)
+        #expect(store.peek(modelName: droppedModel).isEmpty)
 
         // Control: an unrelated model's checkin must still succeed -- proves the rejection above
         // is targeted at `droppedModel`'s epoch, not some global side effect of calling `drop`.
         let otherAccepted = store.checkin(modelName: otherModel, slot: checkedOutOther, epoch: otherEpoch)
         #expect(otherAccepted, "checkin for an untouched model must still succeed")
-        #expect(store.peek(modelName: otherModel) != nil)
+        #expect(!store.peek(modelName: otherModel).isEmpty)
     }
 
     @Test func currentEpochCapturedOnTheMissPathIsInvalidatedByADropAllBeforeCheckin() {
@@ -842,7 +858,7 @@ struct PromptCacheEpochInvalidationTests {
         )
         let accepted = store.checkin(modelName: modelName, slot: freshSlot, epoch: epoch)
         #expect(accepted == false, "a global epoch bump before checkin must reject even a miss-path write-back")
-        #expect(store.peek(modelName: modelName) == nil)
+        #expect(store.peek(modelName: modelName).isEmpty)
     }
 
     @Test func ordinaryCheckoutCheckinRoundTripWithNoInterveningDropStillStores() {
@@ -850,21 +866,21 @@ struct PromptCacheEpochInvalidationTests {
         // like a passing suite sitting on top of a cache that never actually stores anything.
         let store = PromptCacheStore()
         let modelName = "model-clean-path"
-        let slot = PromptCacheSlot(
-            tokens: [1, 2],
-            cache: [KVCacheSimple()],
-            kvConfig: PromptCacheKVConfig(maxKVSize: 100)
-        )
+        let tokens = [1, 2]
+        let kvConfig = PromptCacheKVConfig(maxKVSize: 100)
+        let slot = PromptCacheSlot(tokens: tokens, cache: [KVCacheSimple()], kvConfig: kvConfig)
         store.checkin(modelName: modelName, slot: slot, epoch: store.currentEpoch(modelName: modelName))
 
-        guard let (checkedOut, epoch) = store.checkout(modelName: modelName) else {
+        guard let (checkedOut, epoch) = testTakeFullMatch(
+            store, modelName: modelName, tokens: tokens, kvConfig: kvConfig
+        ) else {
             Issue.record("expected a slot to check out")
             return
         }
 
         let accepted = store.checkin(modelName: modelName, slot: checkedOut, epoch: epoch)
         #expect(accepted, "an ordinary checkout/checkin round trip with no intervening drop must still store")
-        #expect(store.peek(modelName: modelName) != nil)
+        #expect(!store.peek(modelName: modelName).isEmpty)
     }
 }
 
@@ -993,7 +1009,7 @@ struct PromptCacheEndToEndTests {
         let turn1 = try await runner.runChat(userInput: .init(chat: messages), parameters: parameters)
 
         let slotAfterTurn1 = try #require(
-            store.peek(modelName: modelName),
+            store.peek(modelName: modelName).first,
             "expected a slot to be stored after a clean turn"
         )
 
@@ -1006,7 +1022,7 @@ struct PromptCacheEndToEndTests {
         let baseline = try await runUncached(container: container, messages: messages, parameters: parameters)
         #expect(turn2.output == baseline.output)
 
-        let slotAfterTurn2 = try #require(store.peek(modelName: modelName), "expected a slot to be stored after turn 2")
+        let slotAfterTurn2 = try #require(store.peek(modelName: modelName).first, "expected a slot to be stored after turn 2")
 
         // The stored slot always holds exactly the prompt tokens for the last clean turn (no
         // generated tokens); turn 2's prompt is turn 1's prompt plus the appended messages, so
@@ -1138,7 +1154,7 @@ struct PromptCacheEndToEndTests {
 
         var messages: [MLXLMCommon.Chat.Message] = [.system(words([0])), .user(words([1, 2]))]
         let turn1 = try await runner.runChat(userInput: .init(chat: messages), parameters: parameters)
-        #expect(store.peek(modelName: modelName) != nil, "setup sanity: turn 1 must have primed a slot")
+        #expect(!store.peek(modelName: modelName).isEmpty, "setup sanity: turn 1 must have primed a slot")
 
         messages.append(.assistant(turn1.output))
         messages.append(.user(words([3, 4, 5])))
@@ -1151,7 +1167,7 @@ struct PromptCacheEndToEndTests {
 
         #expect(turn2.output == baseline.output)
         #expect(
-            store.peek(modelName: modelName) == nil,
+            store.peek(modelName: modelName).isEmpty,
             """
             a bypassed cache hit must neither resurrect the slot resolvePromptCacheReuse already \
             checked out nor store a new one -- run.cache is nil on the .kvQuantizationUnsupported path
@@ -1194,7 +1210,7 @@ struct PromptCacheEndToEndTests {
         // runChat does not throw on cancellation; it returns whatever was accumulated so far.
         _ = try await cancellableTask.value
 
-        #expect(store.peek(modelName: modelName) == nil, "an aborted generation must never be stored")
+        #expect(store.peek(modelName: modelName).isEmpty, "an aborted generation must never be stored")
 
         // The next request on the same model must be a clean run with correct output -- never
         // corrupted state from the cancelled generation.
@@ -1215,7 +1231,7 @@ struct PromptCacheEndToEndTests {
         // in-flight inference that has already checked a slot out for reuse.
         var messages: [MLXLMCommon.Chat.Message] = [.system(words([0])), .user(words([1, 2]))]
         let turn1 = try await runner.runChat(userInput: .init(chat: messages), parameters: parameters)
-        #expect(store.peek(modelName: modelName) != nil, "setup sanity: turn 1 must have primed a slot")
+        #expect(!store.peek(modelName: modelName).isEmpty, "setup sanity: turn 1 must have primed a slot")
 
         messages.append(.assistant(turn1.output))
         messages.append(.user(words([3, 4, 5])))
@@ -1237,7 +1253,7 @@ struct PromptCacheEndToEndTests {
 
         #expect(turn2.output.isEmpty == false)
         #expect(
-            store.peek(modelName: modelName) == nil,
+            store.peek(modelName: modelName).isEmpty,
             "turn 2's check-in must not resurrect a slot dropAll() already cleared"
         )
 
@@ -1257,7 +1273,7 @@ struct PromptCacheEndToEndTests {
 
         var messages: [MLXLMCommon.Chat.Message] = [.system(words([0])), .user(words([1, 2]))]
         let turn1 = try await runner.runChat(userInput: .init(chat: messages), parameters: parameters)
-        #expect(store.peek(modelName: modelName) != nil, "setup sanity: turn 1 must have primed a slot")
+        #expect(!store.peek(modelName: modelName).isEmpty, "setup sanity: turn 1 must have primed a slot")
 
         messages.append(.assistant(turn1.output))
         messages.append(.user(words([3, 4, 5])))
@@ -1278,7 +1294,7 @@ struct PromptCacheEndToEndTests {
 
         #expect(turn2.output.isEmpty == false)
         #expect(
-            store.peek(modelName: modelName) == nil,
+            store.peek(modelName: modelName).isEmpty,
             "turn 2's check-in must not resurrect a slot drop(modelName:) already cleared"
         )
 
@@ -1315,7 +1331,7 @@ struct PromptCacheEndToEndTests {
             // expected
         }
 
-        #expect(store.peek(modelName: modelName) == nil, "an aborted generation must never be stored")
+        #expect(store.peek(modelName: modelName).isEmpty, "an aborted generation must never be stored")
 
         let followUp = try await runner.runChat(userInput: .init(chat: messages), parameters: parameters)
         let baseline = try await runUncached(container: container, messages: messages, parameters: parameters)
@@ -1329,12 +1345,12 @@ struct PromptCacheEndToEndTests {
         let runner = ModelRunner(container: container, promptCacheStore: store)
         let parameters = GenerateParameters(maxTokens: 4, maxKVSize: 4096, temperature: 0)
 
-        #expect(store.peek(modelName: modelName) == nil)
+        #expect(store.peek(modelName: modelName).isEmpty)
 
         let messages: [MLXLMCommon.Chat.Message] = [.system(words([0])), .user(words([1]))]
         let result = try await runner.runChat(userInput: .init(chat: messages), parameters: parameters)
 
-        let slot = try #require(store.peek(modelName: modelName), "expected a slot after a clean completion")
+        let slot = try #require(store.peek(modelName: modelName).first, "expected a slot after a clean completion")
 
         #expect(slot.tokens.isEmpty == false)
         #expect(slot.kvConfig.maxKVSize == 4096)
