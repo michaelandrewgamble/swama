@@ -33,11 +33,26 @@ public actor ModelRunner {
 
     // MARK: Lifecycle
 
-    /// - Parameter promptCacheStore: defaults to the process-wide singleton; overridable so
-    ///   tests can inject an isolated store instead of sharing global state.
-    public init(container: ModelContainer, promptCacheStore: PromptCacheStore = .shared) {
+    /// - Parameters:
+    ///   - promptCacheStore: defaults to the process-wide singleton; overridable so tests can
+    ///     inject an isolated store instead of sharing global state.
+    ///   - diskPromptCacheStore: defaults to the process-wide singleton (inert unless `serve`
+    ///     configured a `--prompt-cache-dir`); overridable so tests can point an isolated
+    ///     instance at a temp directory.
+    ///   - onDiskCheckpointScheduled: test-only seam. When a clean completion schedules a
+    ///     background disk checkpoint, the spawned `Task` handle is handed to this closure so a
+    ///     test can `await` it deterministically instead of racing or polling. Never set in
+    ///     production; the checkpoint is always fire-and-forget there.
+    public init(
+        container: ModelContainer,
+        promptCacheStore: PromptCacheStore = .shared,
+        diskPromptCacheStore: DiskPromptCacheStore = .shared,
+        onDiskCheckpointScheduled: (@Sendable (Task<Void, Never>) -> Void)? = nil
+    ) {
         self.container = container
         self.promptCacheStore = promptCacheStore
+        self.diskPromptCacheStore = diskPromptCacheStore
+        self.onDiskCheckpointScheduled = onDiskCheckpointScheduled
     }
 
     // MARK: Public
@@ -53,24 +68,28 @@ public actor ModelRunner {
     /// Runs the model with chat messages, returning the generated output and token usage.
     public nonisolated func runWithChatUsage(
         chatMessages: [MLXLMCommon.Chat.Message],
-        parameters: GenerateParameters
+        parameters: GenerateParameters,
+        dry: DRYParameters? = nil
     ) async throws -> ChatRunResult {
         let userInput = MLXLMCommon.UserInput(chat: chatMessages)
         return try await runChat(
             userInput: userInput,
-            parameters: parameters
+            parameters: parameters,
+            dry: dry
         )
     }
 
     /// Non-streaming chat execution - collects all output and returns at the end
     public nonisolated func runChatNonStream(
         userInput: MLXLMCommon.UserInput,
-        parameters: GenerateParameters
+        parameters: GenerateParameters,
+        dry: DRYParameters? = nil
     ) async throws -> ChatRunResult {
         // For non-streaming, we don't provide callbacks, so runChat will accumulate internally
         try await runChat(
             userInput: userInput,
-            parameters: parameters
+            parameters: parameters,
+            dry: dry
         )
     }
 
@@ -78,6 +97,7 @@ public actor ModelRunner {
     public nonisolated func runChat(
         userInput: MLXLMCommon.UserInput,
         parameters: GenerateParameters,
+        dry: DRYParameters? = nil,
         onToken: (@Sendable (String) async throws -> Void)? = nil,
         onToolCall: (@Sendable (MLXLMCommon.ToolCall) async throws -> Void)? = nil
     ) async throws -> ChatRunResult {
@@ -85,6 +105,7 @@ public actor ModelRunner {
             userInput: userInput,
             parameters: parameters,
             contextLimit: nil,
+            dry: dry,
             onToken: onToken,
             onToolCall: onToolCall
         )
@@ -94,6 +115,7 @@ public actor ModelRunner {
         userInput: MLXLMCommon.UserInput,
         parameters: GenerateParameters,
         contextLimit: Int?,
+        dry: DRYParameters? = nil,
         onToken: (@Sendable (String) async throws -> Void)? = nil,
         onToolCall: (@Sendable (MLXLMCommon.ToolCall) async throws -> Void)? = nil
     ) async throws -> ChatRunResult {
@@ -195,7 +217,7 @@ public actor ModelRunner {
             let kvConfig = PromptCacheKVConfig(parameters: generationParameters, maxKVSize: maxKVSize)
             let fullTokens = promptCacheTokenArray(lmInput.text.tokens)
 
-            let cacheDecision = resolvePromptCacheReuse(
+            var cacheDecision = resolvePromptCacheReuse(
                 enabled: PromptCacheConfig.isEnabled,
                 hasMediaInput: hasMediaInput,
                 modelName: modelName,
@@ -204,18 +226,45 @@ public actor ModelRunner {
                 store: promptCacheStore
             )
 
-            // `resolvePromptCacheReuse` cannot see `generationParameters` at all, so it has no way
-            // to know whether a `.reuse` it just returned would actually need
+            // L2 (disk): consulted only on an L1 no_slot miss (restart/eviction) -- never on
+            // `disabled`/`multimodal` (those must not touch either cache layer) and never when
+            // L1 already has a usable slot, even a partial one (a partial in-memory match is
+            // still strictly at least as good as whatever is on disk, and disk lookups are not
+            // free). The `isEnabled` check is cheap (in-memory actor state, no filesystem access
+            // either way) but still saves the manifest-load/lookup round trip whenever no
+            // `--prompt-cache-dir` was configured. The L1 `.noSlot` epoch is reused for the
+            // upgraded `.reuse` -- this store cannot mint its own epoch (see
+            // `DiskPromptCacheStore`'s file header) -- so a `drop`/`dropAll` racing this lookup
+            // still correctly invalidates the eventual `checkin`.
+            if case let .miss(.noSlot, noSlotEpoch) = cacheDecision, await diskPromptCacheStore.isEnabled {
+                if let diskHit = await diskPromptCacheStore.resolve(
+                    modelName: modelName, newTokens: fullTokens, kvConfig: kvConfig
+                ), let noSlotEpoch {
+                    cacheDecision = .reuse(
+                        matchedLength: diskHit.matchedLength,
+                        cache: diskHit.cache,
+                        reason: diskHit.reason,
+                        source: .disk,
+                        epoch: noSlotEpoch
+                    )
+                }
+            }
+
+            // `resolvePromptCacheReuse` cannot see `generationParameters` (or `dry`) at all, so
+            // it has no way to know whether a `.reuse` it just returned would actually need
             // `FullHistoryLogitProcessor` wrapped around a processor that also wants a quantized
             // KV cache -- the one combination no `TokenIterator` initializer can honour correctly
             // (see `PromptCacheIteratorStrategy.bypass`). Override that specific case to an
             // equivalent `.miss` here, once, so both the switch below and the log line after it
-            // agree on the same effective decision without duplicating this check.
+            // agree on the same effective decision without duplicating this check. DRY counts as
+            // a penalty processor here exactly like repetition/presence/frequency do -- it is
+            // chained into the same `baseProcessor` inside `buildPromptCacheGenerationRun`.
+            let hasPenaltyOrDRYProcessor = generationParameters.processor() != nil || (dry?.isEnabled ?? false)
             let effectiveCacheDecision: PromptCacheResolution =
-                if case let .reuse(_, _, _, epoch) = cacheDecision,
+                if case let .reuse(_, _, _, _, epoch) = cacheDecision,
                 promptCacheIteratorStrategy(
                     needsFullHistoryWrapper: true,
-                    hasPenaltyProcessor: generationParameters.processor() != nil,
+                    hasPenaltyProcessor: hasPenaltyOrDRYProcessor,
                     kvBits: generationParameters.kvBits
                 ) == .bypass {
                     .miss(reason: .kvQuantizationUnsupported, epoch: epoch)
@@ -226,16 +275,22 @@ public actor ModelRunner {
 
             // Captured up front (before generation starts) on every path that will ever write a
             // slot back -- `nil` only for `.disabled`/`.multimodal`, which never touch the store
-            // at all. `resolvePromptCacheReuse` already captured this from `checkout` (reuse,
-            // and the checked-out-but-rejected miss reasons) or `currentEpoch` (`.noSlot`); see
-            // `PromptCacheEpoch`'s doc comment for why it has to be this early.
+            // at all. `resolvePromptCacheReuse` (or the disk upgrade above) already captured
+            // this; see `PromptCacheEpoch`'s doc comment for why it has to be this early.
             let cacheEpoch: PromptCacheEpoch? =
                 switch effectiveCacheDecision {
-                case let .reuse(_, _, _, epoch):
+                case let .reuse(_, _, _, _, epoch):
                     epoch
                 case let .miss(_, epoch):
                     epoch
                 }
+
+            // Hoisted so `container.perform`'s closure (concurrently-executing code) can capture
+            // it without capturing `self`; DRY needs `context.tokenizer`/`context.configuration
+            // .name`, only available inside that closure, so the `DRYLogitProcessor` itself is
+            // built there, not here -- see `buildPromptCacheGenerationRun` and the plain-path
+            // branch below.
+            let dryParameters = dry
 
             let run: PromptCacheGenerationRun = try await container.perform { context in
                 switch effectiveCacheDecision {
@@ -250,24 +305,80 @@ public actor ModelRunner {
                     // `resolvePromptCacheReuse` already checked out is simply never checked back
                     // in below (`run.cache` is `nil` here), exactly like every other
                     // rejected-but-checked-out miss reason.
-                    let stream = try generate(
+                    guard let dryParameters, dryParameters.isEnabled else {
+                        let stream = try generate(
+                            input: lmInput,
+                            parameters: generationParameters,
+                            context: context
+                        )
+                        return PromptCacheGenerationRun(stream: stream, task: nil, cache: nil, prefillMs: nil)
+                    }
+
+                    // DRY needs a custom processor, which `generate(parameters:)` cannot inject;
+                    // build the iterator directly, chaining DRY after the engine's own penalty
+                    // processors (llama.cpp order) and passing the parameter-derived cache
+                    // explicitly so maxKVSize behavior is unchanged. `iterInput` is already the
+                    // full prompt on this path, so no `FullHistoryLogitProcessor` wrapper is
+                    // needed.
+                    //
+                    // KNOWN LIMITATION, carried forward unchanged from the original DRY commit
+                    // (521a29e, pre-dates the prompt cache entirely): this is the same
+                    // `processor:`-taking `TokenIterator` initializer `PromptCacheIteratorStrategy
+                    // .bypass` exists to avoid on the cache-HIT path, because it hardcodes
+                    // `kvBits: nil` internally and so never fires a mid-generation
+                    // `maybeQuantizeKVCache` even when `generationParameters.kvBits` is set. On
+                    // THIS (cache-disabled/multimodal/declined) miss path there is no cache-hit to
+                    // decline instead, so DRY+kvBits together here would silently skip
+                    // quantization rather than erroring or falling back -- exactly the class of
+                    // defect `PromptCacheMissReason.kvQuantizationUnsupported` was built to name on
+                    // the cache-hit path. Not fixed here: swama sets no caller-facing `kv_bits`
+                    // knob today (confirmed both in the DRY server surface and in
+                    // `LegacyServerCoreBackend.makeParameters`), so this is unreachable in
+                    // practice, and closing it needs a new miss-reason-shaped signal this path
+                    // doesn't have -- out of scope for this sync. Named so a future `kv_bits`
+                    // passthrough doesn't reintroduce it silently.
+                    let dryProcessor = DRYLogitProcessor(
+                        parameters: dryParameters,
+                        resolvedPenaltyLastN: dryParameters.penaltyLastN < 0
+                            ? effectiveContextLimit
+                            : dryParameters.penaltyLastN,
+                        tokenizer: context.tokenizer,
+                        cacheKey: context.configuration.name
+                    )
+                    let processor = ChainedLogitProcessor(
+                        processors: [generationParameters.processor(), dryProcessor].compactMap { $0 }
+                    )
+                    let iterator = try TokenIterator(
                         input: lmInput,
-                        parameters: generationParameters,
-                        context: context
+                        model: context.model,
+                        cache: context.model.newCache(parameters: generationParameters),
+                        processor: processor,
+                        sampler: generationParameters.sampler(),
+                        prefillStepSize: generationParameters.prefillStepSize,
+                        maxTokens: generationParameters.maxTokens
+                    )
+                    let (stream, _) = generateTask(
+                        promptTokenCount: lmInput.text.tokens.size,
+                        modelConfiguration: context.configuration,
+                        tokenizer: context.tokenizer,
+                        iterator: iterator
                     )
                     return PromptCacheGenerationRun(stream: stream, task: nil, cache: nil, prefillMs: nil)
 
-                case let .reuse(matchedLength, reusedCache, _, _):
-                    // Cache hit: feed only the unmatched suffix, but prime the penalty
-                    // processors with the FULL history (not just the suffix), or their windowed
-                    // state would silently diverge from the uncached baseline.
+                case let .reuse(matchedLength, reusedCache, _, _, _):
+                    // Cache hit (memory or disk -- both proceed identically from here): feed only
+                    // the unmatched suffix, but prime the penalty/DRY processors with the FULL
+                    // history (not just the suffix), or their windowed state would silently
+                    // diverge from the uncached baseline.
                     let suffixInput = LMInput(tokens: MLXArray(Array(fullTokens[matchedLength...])))
                     return try buildPromptCacheGenerationRun(
                         iterInput: suffixInput,
                         cache: reusedCache,
                         fullHistory: lmInput.text.tokens,
                         context: context,
-                        generationParameters: generationParameters
+                        generationParameters: generationParameters,
+                        dryParameters: dryParameters,
+                        effectiveContextLimit: effectiveContextLimit
                     )
 
                 case .miss:
@@ -279,7 +390,9 @@ public actor ModelRunner {
                         cache: freshCache,
                         fullHistory: nil,
                         context: context,
-                        generationParameters: generationParameters
+                        generationParameters: generationParameters,
+                        dryParameters: dryParameters,
+                        effectiveContextLimit: effectiveContextLimit
                     )
                 }
             }
@@ -364,7 +477,7 @@ public actor ModelRunner {
             // asserting that pairing means a future divergence skips the store instead of
             // trapping.
             if let cache = run.cache, let cacheEpoch, thrownError == nil, Task.isCancelled == false {
-                storePromptCacheIfReusable(
+                let storedInMemory = storePromptCacheIfReusable(
                     cache: cache,
                     fullTokens: fullTokens,
                     promptTokenCount: promptTokens,
@@ -373,6 +486,29 @@ public actor ModelRunner {
                     epoch: cacheEpoch,
                     store: promptCacheStore
                 )
+
+                // Disk checkpoint (L2), scheduled off-path -- never awaited here, never allowed
+                // to delay or block this response. `cache` is now checked back into the L1 slot
+                // the very next request on this model could check out and mutate as soon as this
+                // function returns, so `cache.map { $0.copy() }` makes an independent deep copy
+                // *synchronously, before* the detached Task is spawned -- the background write
+                // must never touch the live arrays it was handed back, only its own copy. The
+                // `.copy()` calls themselves only build a new lazy MLX graph node (cheap); the
+                // actual write -- and whatever GPU work evaluating that graph requires -- happens
+                // entirely inside the detached task, off the response path. Gated on
+                // `storedInMemory` (not just `run.cache != nil`) so a slot the epoch check just
+                // rejected -- a `drop`/`dropAll` raced this generation -- is not persisted either;
+                // the abandonment semantics match L1 exactly.
+                if storedInMemory, await diskPromptCacheStore.isEnabled {
+                    let checkpointSlot = PromptCacheSlot(
+                        tokens: fullTokens, cache: cache.map { $0.copy() }, kvConfig: kvConfig
+                    )
+                    let diskStore = diskPromptCacheStore
+                    let checkpointTask = Task.detached(priority: .utility) {
+                        await diskStore.checkpointIfNeeded(modelName: modelName, slot: checkpointSlot)
+                    }
+                    onDiskCheckpointScheduled?(checkpointTask)
+                }
             }
 
             if let thrownError {
@@ -404,6 +540,8 @@ public actor ModelRunner {
 
     let container: ModelContainer
     private let promptCacheStore: PromptCacheStore
+    private let diskPromptCacheStore: DiskPromptCacheStore
+    private let onDiskCheckpointScheduled: (@Sendable (Task<Void, Never>) -> Void)?
 }
 
 // MARK: - GenerationDiagnosticOutcome
@@ -785,9 +923,32 @@ private func buildPromptCacheGenerationRun(
     cache: [KVCache],
     fullHistory: MLXArray?,
     context: ModelContext,
-    generationParameters: GenerateParameters
+    generationParameters: GenerateParameters,
+    dryParameters: DRYParameters?,
+    effectiveContextLimit: Int
 ) throws -> PromptCacheGenerationRun {
-    let baseProcessor: LogitProcessor? = generationParameters.processor()
+    // DRY is chained after the engine's own penalty processors (llama.cpp order), then the whole
+    // chain is treated as one `baseProcessor` -- from here down this is indistinguishable from
+    // any other configured `LogitProcessor`, so it flows through the exact same
+    // `PromptCacheIteratorStrategy` decision (and its `.bypass`-vs-quantized-KV guard) that
+    // repetition/presence/frequency penalties already use.
+    let baseProcessor: LogitProcessor?
+    if let dryParameters, dryParameters.isEnabled {
+        let dryProcessor = DRYLogitProcessor(
+            parameters: dryParameters,
+            resolvedPenaltyLastN: dryParameters.penaltyLastN < 0
+                ? effectiveContextLimit
+                : dryParameters.penaltyLastN,
+            tokenizer: context.tokenizer,
+            cacheKey: context.configuration.name
+        )
+        baseProcessor = ChainedLogitProcessor(
+            processors: [generationParameters.processor(), dryProcessor].compactMap { $0 }
+        )
+    }
+    else {
+        baseProcessor = generationParameters.processor()
+    }
     let strategy = promptCacheIteratorStrategy(
         needsFullHistoryWrapper: fullHistory != nil,
         hasPenaltyProcessor: baseProcessor != nil,
@@ -858,21 +1019,25 @@ private func logPromptCacheDecision(
 ) {
     let cachedPrefix: Int
     let reason: PromptCacheMissReason?
+    let source: PromptCacheHitSource?
     switch decision {
-    case let .reuse(matchedLength, _, reuseReason, _):
+    case let .reuse(matchedLength, _, reuseReason, hitSource, _):
         cachedPrefix = matchedLength
         reason = reuseReason
+        source = hitSource
 
     case let .miss(missReason, _):
         cachedPrefix = 0
         reason = missReason
+        source = nil
     }
     let prefilledSuffix = promptTokens - cachedPrefix
     let prefillDescription = prefillMs.map { String(format: "%.1f", $0) } ?? "n/a"
     let reasonDescription = reason?.rawValue ?? "none"
+    let sourceDescription = source?.rawValue ?? "none"
 
     modelRunnerLogger.info(
-        "prompt_cache prompt_tokens=\(promptTokens) cached_prefix=\(cachedPrefix) prefilled_suffix=\(prefilledSuffix) prefill_ms=\(prefillDescription, privacy: .public) reason=\(reasonDescription, privacy: .public)"
+        "prompt_cache prompt_tokens=\(promptTokens) cached_prefix=\(cachedPrefix) prefilled_suffix=\(prefilledSuffix) prefill_ms=\(prefillDescription, privacy: .public) reason=\(reasonDescription, privacy: .public) source=\(sourceDescription, privacy: .public)"
     )
 }
 
@@ -882,6 +1047,7 @@ private func logPromptCacheDecision(
 /// reuse, or `epoch` has been invalidated by a `drop(modelName:)`/`dropAll()` that ran while this
 /// generation was in flight (see `PromptCacheEpoch`), in which case the slot is simply not
 /// written and the miss is logged for diagnosability.
+@discardableResult
 private func storePromptCacheIfReusable(
     cache: [KVCache],
     fullTokens: [Int],
@@ -890,12 +1056,12 @@ private func storePromptCacheIfReusable(
     modelName: String,
     epoch: PromptCacheEpoch,
     store: PromptCacheStore
-) {
+) -> Bool {
     guard promptCacheIsReusable(cache) else {
         modelRunnerLogger.info(
             "prompt_cache store skipped model=\(modelName, privacy: .public) reason=\(PromptCacheMissReason.rotated.rawValue, privacy: .public)"
         )
-        return
+        return false
     }
 
     for layer in cache {
@@ -912,4 +1078,5 @@ private func storePromptCacheIfReusable(
             "prompt_cache store skipped model=\(modelName, privacy: .public) reason=\(PromptCacheMissReason.invalidated.rawValue, privacy: .public)"
         )
     }
+    return stored
 }

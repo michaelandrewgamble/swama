@@ -24,6 +24,11 @@ public enum CompletionsHandler {
         let repetition_context_size: Int?
         let presence_penalty: Float?
         let frequency_penalty: Float?
+        let dry_multiplier: Float?
+        let dry_base: Float?
+        let dry_allowed_length: Int?
+        let dry_penalty_last_n: Int?
+        let dry_sequence_breakers: [String]?
         let context_limit: Int?
         let max_tokens: Int?
         let stream: Bool?
@@ -496,6 +501,11 @@ public enum CompletionsHandler {
                 repetitionContextSize: payload.repetition_context_size ?? 20,
                 presencePenalty: payload.presence_penalty,
                 frequencyPenalty: payload.frequency_penalty,
+                dryMultiplier: payload.dry_multiplier,
+                dryBase: payload.dry_base ?? 1.75,
+                dryAllowedLength: payload.dry_allowed_length ?? 2,
+                dryPenaltyLastN: payload.dry_penalty_last_n ?? -1,
+                drySequenceBreakers: payload.dry_sequence_breakers ?? GenerationOptions.defaultDrySequenceBreakers,
                 contextLimit: payload.context_limit
             ),
             tools: payload.tools?.map(coreTool) ?? []
