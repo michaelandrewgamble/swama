@@ -25,10 +25,20 @@ struct Serve: AsyncParsableCommand {
     )
     var promptCacheSlots: Int?
 
+    @Option(
+        name: .long,
+        help: "Seconds an unused model may sit idle before it's evicted from memory; 0 disables idle eviction (default: SWAMA_MODEL_IDLE_TIMEOUT_SECONDS env var, or \(ModelIdleTimeoutConfig.defaultSeconds))."
+    )
+    var idleTimeout: Int?
+
     @OptionGroup()
     var commonOptions: CommonRunOptions
 
     func run() async throws {
+        // Set before anything can touch `ModelPool.shared` -- its `init()` resolves the idle
+        // timeout once, from this override if present else the env var else the default.
+        ModelIdleTimeoutConfig.setOverride(idleTimeout)
+
         try await SwamaDiagnostics.withSession(mode: .serve) {
             // Use the ServerManager from SwamaKit to run the server in CLI mode.
             // Create a new instance of ServerManager for the CLI.
