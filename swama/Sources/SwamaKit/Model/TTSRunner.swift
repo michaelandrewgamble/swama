@@ -15,6 +15,13 @@ public enum AudioResult: Sendable {
 
 /// One word's time span in a synthesized clip, seconds from the start of the audio.
 /// Produced only for models that expose phoneme/duration alignment (Kokoro today).
+///
+/// `end` is where the word's own SPEECH ends — trailing punctuation (and any pause
+/// token that phonemizes after it) is excluded from the span, though it still
+/// advances the cumulative clock that positions every later word. A punctuated
+/// sentence therefore has `end < start` of the next word whenever Kokoro renders a
+/// pause after the punctuation (`alignWords`'s doc comment); consecutive words are
+/// no longer assumed contiguous.
 public struct TTSWordTiming: Sendable {
     public let text: String
     public let start: TimeInterval
@@ -516,6 +523,28 @@ public final class TTSRunner: @unchecked Sendable {
     /// number or symbol whose phonemization expands into more space-separated pieces than
     /// the one input token it came from), alignment is not trustworthy — return `nil` rather
     /// than emit misaligned words.
+    ///
+    /// A word's END is the end of its LAST NON-PUNCTUATION, non-whitespace scalar — not the
+    /// end of the whole space-delimited chunk. Field evidence (2026-09-14 session capture)
+    /// showed word windows ballooning to ~1s on ordinary punctuated words ("Pear." 0.94s,
+    /// "thanks!" 1.07s, next to 0.1–0.3s for unpunctuated words): Kokoro's G2P passes
+    /// standard punctuation through as literal scalars in `phonemized` (`EnglishG2P
+    /// .punctuationTagPhonemes`/`.punctuactions` in the pinned mlx-audio-swift checkout), and
+    /// a comma/period/question-mark/exclamation carries its own duration — the pause the
+    /// synthesizer renders after it — which the OLD code folded into the word's span because
+    /// it summed every non-whitespace scalar's frames without distinguishing them. Excluding
+    /// trailing punctuation from the span (while still letting its frames advance
+    /// `cumulativeFrames`, so every LATER word's start is unaffected) fixes the span without
+    /// touching word `text` or positioning at all. This is a real "gap" now: `end` can sit
+    /// well before the next word's `start`, where before the two were always contiguous —
+    /// callers that assumed `word[i].end == word[i+1].start` (none inside this module) would
+    /// need updating, but nothing here made that assumption.
+    ///
+    /// A token that is punctuation ONLY (no letter/IPA scalar ever appears — e.g. a
+    /// standalone "--" the input tokenizer emitted as its own whitespace-delimited word) has
+    /// no "last non-punctuation scalar" to end at; its span collapses to zero length at its
+    /// own start rather than borrowing a neighbor's frames, so it disappears into whichever
+    /// gap surrounds it instead of animating anything.
     static func alignWords(
         inputText: String,
         phonemized: String,
@@ -549,18 +578,21 @@ public final class TTSRunner: @unchecked Sendable {
         let textWords = inputText.split { $0.isWhitespace }.map(String.init)
 
         var phonemeWordStarts: [Double] = []
-        var phonemeWordFrames: [Double] = []
+        // The cumulative frame count at the end of each word's LAST non-punctuation
+        // scalar — `nil` for a word that never had one (punctuation-only), resolved to
+        // its own start (zero length) below rather than left dangling.
+        var phonemeWordContentEnds: [Double?] = []
         var cumulativeFrames = Double(allDurations[0]) // leading pad token
         var currentStart: Double?
-        var currentFrames = 0.0
+        var currentContentEnd: Double?
 
         for (scalar, frames) in zip(scalars, perScalarDurations) {
             if scalar.properties.isWhitespace {
                 if let start = currentStart {
                     phonemeWordStarts.append(start)
-                    phonemeWordFrames.append(currentFrames)
+                    phonemeWordContentEnds.append(currentContentEnd)
                     currentStart = nil
-                    currentFrames = 0
+                    currentContentEnd = nil
                 }
                 cumulativeFrames += Double(frames)
                 continue
@@ -568,12 +600,14 @@ public final class TTSRunner: @unchecked Sendable {
             if currentStart == nil {
                 currentStart = cumulativeFrames
             }
-            currentFrames += Double(frames)
             cumulativeFrames += Double(frames)
+            if !isPunctuationScalar(scalar) {
+                currentContentEnd = cumulativeFrames
+            }
         }
         if let start = currentStart {
             phonemeWordStarts.append(start)
-            phonemeWordFrames.append(currentFrames)
+            phonemeWordContentEnds.append(currentContentEnd)
         }
 
         guard phonemeWordStarts.count == textWords.count else {
@@ -584,11 +618,26 @@ public final class TTSRunner: @unchecked Sendable {
         var result: [TTSWordTiming] = []
         result.reserveCapacity(textWords.count)
         for i in 0 ..< textWords.count {
-            let start = phonemeWordStarts[i] * secondsPerFrame
-            let end = min((phonemeWordStarts[i] + phonemeWordFrames[i]) * secondsPerFrame, durationSeconds)
+            let startFrames = phonemeWordStarts[i]
+            let start = startFrames * secondsPerFrame
+            // No non-punctuation scalar in this word (punctuation-only token): zero
+            // length at its own start rather than borrowing a neighbor's duration.
+            let endFrames = phonemeWordContentEnds[i] ?? startFrames
+            let end = min(max(endFrames, startFrames) * secondsPerFrame, durationSeconds)
             result.append(TTSWordTiming(text: textWords[i], start: start, end: end))
         }
         return result
+    }
+
+    /// Whether Kokoro's phonemizer emitted `scalar` as literal punctuation rather than
+    /// a phoneme. The pinned mlx-audio-swift `EnglishG2P` passes punctuation through
+    /// unchanged (`.punctuactions`: `;:,.!?—…"""`, plus curly quotes via
+    /// `.punctuationTagPhonemes`) — none of those scalars is ever an IPA phoneme, so
+    /// `CharacterSet.punctuationCharacters` (Unicode general category P*, per Apple's
+    /// own doc) draws exactly the line `alignWords`'s doc comment needs, with no
+    /// dependency on that `internal` type.
+    private static func isPunctuationScalar(_ scalar: Unicode.Scalar) -> Bool {
+        CharacterSet.punctuationCharacters.contains(scalar)
     }
 
     private func resolveVoice(_ voice: String?) -> String? {

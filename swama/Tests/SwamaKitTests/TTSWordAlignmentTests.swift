@@ -67,6 +67,103 @@ struct TTSWordAlignmentTests {
     }
 
     @Test
+    func trailingPunctuationIsExcludedFromWordEnd() throws {
+        // "Hi, bye!" again, but this round's assertion is about the SPAN, not just
+        // the text: the comma/exclamation each carry their own (nonzero) duration —
+        // standing in for the pause Kokoro renders after real punctuation — and that
+        // duration must land OUTSIDE both words' `end`, even though it still advances
+        // the frame clock that positions "bye!"'s own start.
+        //
+        // scalars: h(1) i(1) ,(5) space(1) b(1) y(1) e(1) !(9) -> 8 scalars, frames
+        // sum to 1+1+5+1+1+1+1+9 = 20, plus the leading/trailing pad = 20 total.
+        let durations = MLXArray([Int32(0), 1, 1, 5, 1, 1, 1, 1, 9, 0])
+
+        let words = try #require(TTSRunner.alignWords(
+            inputText: "Hi, bye!",
+            phonemized: "hi, bye!",
+            durations: durations,
+            sampleCount: 20,
+            sampleRate: 1
+        ))
+
+        #expect(words.count == 2)
+        // "Hi," starts at 0, and its content ("h", "i") ends at 2 — the comma's 5
+        // frames are excluded, though they still separate it from "bye!".
+        #expect(words[0].start == 0)
+        #expect(words[0].end == 2)
+        // "bye!" starts after h(1)+i(1)+,(5)+space(1) = 8 frames, and its content
+        // ("b","y","e") ends 3 frames later at 11 — the "!"'s 9 frames are excluded.
+        #expect(words[1].start == 8)
+        #expect(words[1].end == 11)
+
+        // The gap this round introduces: a word's end can now sit strictly before
+        // the NEXT word's start (previously always ==, since the pause was folded
+        // into the preceding word's own span).
+        #expect(words[0].end < words[1].start)
+        // The final word's own trailing punctuation is likewise excluded from the
+        // clip: `end` (11) sits well before `sampleCount` (20), the pause that would
+        // otherwise run all the way to the end of the clip.
+        #expect(words[1].end < 20)
+    }
+
+    @Test
+    func questionMarkIsExcludedFromWordEnd() throws {
+        // "Bye?" — a different punctuation mark, same claim: the "?" contributes to
+        // cumulative time (so a later word, if any, still starts in the right place)
+        // but not to this word's own span.
+        // scalars: b(1) y(1) e(1) ?(6) -> 4 scalars, frames sum to 9, total 9.
+        let durations = MLXArray([Int32(0), 1, 1, 1, 6, 0])
+
+        let words = try #require(TTSRunner.alignWords(
+            inputText: "Bye?",
+            phonemized: "bye?",
+            durations: durations,
+            sampleCount: 9,
+            sampleRate: 1
+        ))
+
+        #expect(words.count == 1)
+        #expect(words[0].start == 0)
+        #expect(words[0].end == 3)
+        #expect(words[0].end < 9)
+    }
+
+    @Test
+    func punctuationOnlyTokenCollapsesToZeroLengthAtItsStart() throws {
+        // "Wait -- what" — the middle input word is punctuation only (an em-dash
+        // stand-in). It has no non-punctuation scalar to end at, so its span must
+        // collapse to zero length at its own start rather than borrow either
+        // neighbor's duration or crash on a missing content end.
+        // scalars: w a i t [space] - - [space] w h a t -> 12 scalars (dashes keep
+        // their own space-delimited slot, matching the input's 3 whitespace-
+        // delimited tokens); frames 1,1,1,1, 1, 2,2, 1, 1,1,1,1 sum to 14, total 14.
+        let durations = MLXArray([
+            Int32(0), 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 0,
+        ])
+
+        let words = try #require(TTSRunner.alignWords(
+            inputText: "Wait -- what",
+            phonemized: "wait -- what",
+            durations: durations,
+            sampleCount: 14,
+            sampleRate: 1
+        ))
+
+        #expect(words.count == 3)
+        #expect(words[1].text == "--")
+        // Starts right after "Wait " (4 letter-frames + 1 space-frame = 5) and
+        // collapses to zero length there rather than spanning the dashes' own
+        // 4 frames or reaching into "what".
+        #expect(words[1].start == 5)
+        #expect(words[1].end == 5)
+        // Still a real word either side of it.
+        #expect(words[0].text == "Wait")
+        #expect(words[2].text == "what")
+        #expect(words[0].end <= words[1].start)
+        #expect(words[1].end <= words[2].start)
+    }
+
+    @Test
     func returnsNilWhenScalarCountDisagreesWithDurationCount() {
         // One too few interior durations for the 5 scalars in "ab cd".
         let durations = MLXArray([Int32(0), 2, 3, 1, 4, 0])
