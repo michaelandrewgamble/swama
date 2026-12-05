@@ -206,18 +206,21 @@ package struct RuntimeGenerationRequest {
         model: String,
         messages: [RuntimeMessage],
         options: RuntimeGenerationOptions,
-        tools: [RuntimeToolDefinition]
+        tools: [RuntimeToolDefinition],
+        chatTemplateKwargs: [String: RuntimeJSONValue] = [:]
     ) {
         self.model = model
         self.messages = messages
         self.options = options
         self.tools = tools
+        self.chatTemplateKwargs = chatTemplateKwargs
     }
 
     package let model: String
     package let messages: [RuntimeMessage]
     package let options: RuntimeGenerationOptions
     package let tools: [RuntimeToolDefinition]
+    package let chatTemplateKwargs: [String: RuntimeJSONValue]
 }
 
 // MARK: - RuntimeGenerationEvent
@@ -371,8 +374,9 @@ package actor RuntimeCoreEngine {
             let contextLimit = request.options.contextLimit ?? defaultContextLimit
             let messages = request.messages
             let tools = request.tools
+            let chatTemplateKwargs = request.chatTemplateKwargs
             let result = try await pool.run(modelName: request.model) { runner in
-                let input = try self.makeUserInput(messages, tools: tools)
+                let input = try self.makeUserInput(messages, tools: tools, chatTemplateKwargs: chatTemplateKwargs)
                 return try await runner.runChat(
                     userInput: input,
                     parameters: parameters,
@@ -663,13 +667,18 @@ package actor RuntimeCoreEngine {
     /// Internal for tests: task #81 compares decision image prompts with the real chat path.
     nonisolated func makeUserInput(
         _ messages: [RuntimeMessage],
-        tools: [RuntimeToolDefinition]
+        tools: [RuntimeToolDefinition],
+        chatTemplateKwargs: [String: RuntimeJSONValue] = [:]
     ) throws -> MLXLMCommon.UserInput {
         let chat = try messages.map(makeChatMessage)
-        return .init(
+        var input = MLXLMCommon.UserInput(
             chat: chat,
             tools: tools.isEmpty ? nil : tools.map(\.mlxValue)
         )
+        if !chatTemplateKwargs.isEmpty {
+            input.additionalContext = chatTemplateKwargs.mapValues(\.sendableValue)
+        }
+        return input
     }
 
     private nonisolated func makeChatMessage(_ message: RuntimeMessage) throws -> MLXLMCommon.Chat.Message {

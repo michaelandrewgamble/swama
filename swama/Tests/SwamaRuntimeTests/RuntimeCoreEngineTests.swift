@@ -25,6 +25,19 @@ struct RuntimeCoreEngineTests {
         #expect(await events.text == result.output)
     }
 
+    @Test func chatTemplateKwargsBecomeTheChatTemplateContext() throws {
+        let engine = RuntimeCoreEngine(pool: makePool())
+        let messages = [RuntimeMessage(role: .user, content: [.text("hi")], toolCalls: [], toolCallID: nil)]
+
+        #expect(try engine.makeUserInput(messages, tools: []).additionalContext == nil)
+
+        let input = try engine.makeUserInput(
+            messages, tools: [], chatTemplateKwargs: ["enable_thinking": .bool(false), "effort": .string("low")]
+        )
+        #expect(input.additionalContext?["enable_thinking"] as? Bool == false)
+        #expect(input.additionalContext?["effort"] as? String == "low")
+    }
+
     @Test func callbackCancellationThrowsInsteadOfReturningPartialResponse() async throws {
         let engine = RuntimeCoreEngine(pool: makePool())
         do {

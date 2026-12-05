@@ -34,6 +34,8 @@ public enum CompletionsHandler {
         let stream: Bool?
         let tools: [Tool]?
         let tool_choice: ToolChoice?
+        /// vLLM/SGLang-style template variables, e.g. `{"enable_thinking": false}`.
+        let chat_template_kwargs: [String: SwamaCore.JSONValue]?
     }
 
     public struct Message: Decodable, Encodable, Sendable {
@@ -508,8 +510,36 @@ public enum CompletionsHandler {
                 drySequenceBreakers: payload.dry_sequence_breakers ?? GenerationOptions.defaultDrySequenceBreakers,
                 contextLimit: payload.context_limit
             ),
-            tools: payload.tools?.map(coreTool) ?? []
+            tools: payload.tools?.map(coreTool) ?? [],
+            chatTemplateKwargs: validatedChatTemplateKwargs(payload.chat_template_kwargs)
         )
+    }
+
+    /// Template variables must be JSON scalars, and `enable_thinking` a boolean: the template
+    /// would silently treat a string such as "false" as true.
+    private static func validatedChatTemplateKwargs(
+        _ kwargs: [String: SwamaCore.JSONValue]?
+    ) throws -> [String: SwamaCore.JSONValue] {
+        let kwargs = kwargs ?? [:]
+        for (key, value) in kwargs {
+            switch value {
+            case .bool,
+                 .double,
+                 .int,
+                 .string:
+                break
+            case .array,
+                 .null,
+                 .object:
+                throw CompletionsError.invalidChatTemplateKwarg(key)
+            }
+        }
+        if let value = kwargs["enable_thinking"] {
+            guard case .bool = value else {
+                throw CompletionsError.invalidChatTemplateKwarg("enable_thinking")
+            }
+        }
+        return kwargs
     }
 
     private static func coreMessage(_ message: Message) throws -> SwamaCore.Message {
@@ -994,6 +1024,7 @@ enum CompletionsError: Error, LocalizedError {
     case invalidRole(String)
     case invalidImageURL
     case invalidToolJSON(String)
+    case invalidChatTemplateKwarg(String)
 
     public var errorDescription: String? {
         switch self {
@@ -1003,6 +1034,8 @@ enum CompletionsError: Error, LocalizedError {
             "Invalid image URL"
         case let .invalidToolJSON(name):
             "Tool '\(name)' requires JSON object arguments or parameters"
+        case let .invalidChatTemplateKwarg(key):
+            "chat_template_kwargs.\(key) must be a JSON scalar (enable_thinking: a boolean)"
         }
     }
 }

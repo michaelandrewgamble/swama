@@ -46,7 +46,8 @@ struct LegacyServerCoreBackend: SwamaEngineBackend {
                 let input = try makeUserInput(
                     request.messages,
                     tools: request.tools,
-                    modelName: modelName
+                    modelName: modelName,
+                    chatTemplateKwargs: request.chatTemplateKwargs
                 )
                 return try await runner.runChatForCore(
                     userInput: input,
@@ -253,18 +254,26 @@ struct LegacyServerCoreBackend: SwamaEngineBackend {
     func makeUserInput(
         _ messages: [SwamaCore.Message],
         tools: [ToolDefinition],
-        modelName: String
+        modelName: String,
+        chatTemplateKwargs: [String: SwamaCore.JSONValue] = [:]
     ) throws -> MLXLMCommon.UserInput {
         let chat = try messages.map(makeChatMessage)
         let mlxTools = tools.isEmpty ? nil : tools.map(\.mlxValue)
+        var input: MLXLMCommon.UserInput
         if messages.contains(where: \.hasMedia), shouldApplyQwen35MultimodalSafety(modelName: modelName) {
-            return .init(
+            input = .init(
                 chat: chat,
                 processing: .init(resize: .init(width: 1344, height: 1344)),
                 tools: mlxTools
             )
         }
-        return .init(chat: chat, tools: mlxTools)
+        else {
+            input = .init(chat: chat, tools: mlxTools)
+        }
+        if !chatTemplateKwargs.isEmpty {
+            input.additionalContext = chatTemplateKwargs.mapValues(\.sendableValue)
+        }
+        return input
     }
 
     private func makeChatMessage(_ message: SwamaCore.Message) throws -> MLXLMCommon.Chat.Message {

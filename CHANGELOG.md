@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `POST /v1/chat/completions` accepts `chat_template_kwargs` (vLLM/SGLang style), e.g.
+  `{"enable_thinking": false}` to switch thinking off per request. Values must be JSON scalars;
+  `enable_thinking` must be a boolean.
+
 ## [2.5.1] - 2026-10-07
 
 ### Fixed

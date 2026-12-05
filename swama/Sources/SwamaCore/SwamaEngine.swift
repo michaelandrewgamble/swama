@@ -407,7 +407,8 @@ private extension GenerationRequest {
             model: model.rawValue,
             messages: messages.map(\.runtimeValue),
             options: options.runtimeValue,
-            tools: tools.map(\.runtimeValue)
+            tools: tools.map(\.runtimeValue),
+            chatTemplateKwargs: chatTemplateKwargs.mapValues(\.runtimeValue)
         )
     }
 }

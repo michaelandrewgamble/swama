@@ -114,6 +114,55 @@ struct HTTPToCoreTests {
         )])
     }
 
+    @Test func chatTemplateKwargsReachTheCoreRequestAndTheChatTemplateContext() throws {
+        func decode(_ extra: String) throws -> CompletionsHandler.CompletionRequest {
+            let json = #"{"model":"m","messages":[{"role":"user","content":"hi"}]\#(extra)}"#
+            return try JSONDecoder().decode(CompletionsHandler.CompletionRequest.self, from: Data(json.utf8))
+        }
+
+        // Absent field: nothing is passed to the template.
+        let absent = try CompletionsHandler.coreRequest(from: decode(""))
+        #expect(absent.chatTemplateKwargs.isEmpty)
+
+        let request = try CompletionsHandler.coreRequest(from: decode(
+            #","chat_template_kwargs":{"enable_thinking":false,"preserve_thinking":true,"effort":"low","budget":3}"#
+        ))
+        #expect(request.chatTemplateKwargs == [
+            "enable_thinking": .bool(false),
+            "preserve_thinking": .bool(true),
+            "effort": .string("low"),
+            "budget": .int(3)
+        ])
+
+        let backend = LegacyServerCoreBackend(modelPool: ServerModelPool.shared)
+        let plain = try backend.makeUserInput(request.messages, tools: [], modelName: "m")
+        #expect(plain.additionalContext == nil)
+        let input = try backend.makeUserInput(
+            request.messages, tools: [], modelName: "m", chatTemplateKwargs: request.chatTemplateKwargs
+        )
+        #expect(input.additionalContext?["enable_thinking"] as? Bool == false)
+        #expect(input.additionalContext?["preserve_thinking"] as? Bool == true)
+        #expect(input.additionalContext?["effort"] as? String == "low")
+        #expect(input.additionalContext?["budget"] as? Int == 3)
+    }
+
+    @Test func chatTemplateKwargsRejectNonScalarsAndNonBooleanThinking() throws {
+        for kwargs in [
+            #"{"enable_thinking":"false"}"#,
+            #"{"enable_thinking":0}"#,
+            #"{"enable_thinking":null}"#,
+            #"{"x":[1]}"#,
+            #"{"x":{"y":1}}"#,
+            #"{"x":null}"#
+        ] {
+            let json = #"{"model":"m","messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":\#(kwargs)}"#
+            let payload = try JSONDecoder().decode(CompletionsHandler.CompletionRequest.self, from: Data(json.utf8))
+            #expect(throws: CompletionsError.self, "must reject: \(kwargs)") {
+                _ = try CompletionsHandler.coreRequest(from: payload)
+            }
+        }
+    }
+
     @Test func chatImageURLsUseOnlySupportedWireForms() throws {
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         let data = Data(#"""

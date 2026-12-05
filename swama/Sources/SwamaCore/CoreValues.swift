@@ -293,18 +293,23 @@ public struct GenerationRequest: Hashable, Codable, Sendable {
         model: ModelID,
         messages: [Message],
         options: GenerationOptions = .init(),
-        tools: [ToolDefinition] = []
+        tools: [ToolDefinition] = [],
+        chatTemplateKwargs: [String: JSONValue] = [:]
     ) {
         self.model = model
         self.messages = messages
         self.options = options
         self.tools = tools
+        self.chatTemplateKwargs = chatTemplateKwargs
     }
 
     public var model: ModelID
     public var messages: [Message]
     public var options: GenerationOptions
     public var tools: [ToolDefinition]
+    /// Extra variables for the model's chat template, e.g. `enable_thinking: false`.
+    /// Empty (the default) leaves the template's own defaults untouched.
+    public var chatTemplateKwargs: [String: JSONValue]
 }
 
 // MARK: - GenerationEvent
