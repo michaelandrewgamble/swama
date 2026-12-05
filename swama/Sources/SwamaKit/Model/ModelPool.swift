@@ -187,6 +187,17 @@ public actor ModelPool {
             "SwamaKit.ModelPool: idle eviction timeout = "
                 + (idleSeconds > 0 ? "\(idleSeconds)s" : "disabled (never evict on idle)")
         )
+        let idleOverrides = ModelIdleTimeoutConfig.resolveModelOverrides()
+        modelMaxIdleTimes = idleOverrides.seconds.mapValues { TimeInterval($0) }
+        if !idleOverrides.seconds.isEmpty {
+            let described = idleOverrides.seconds.sorted { $0.key < $1.key }
+                .map { "\($0.key)=" + ($0.value > 0 ? "\($0.value)s" : "never") }
+                .joined(separator: ", ")
+            NSLog("SwamaKit.ModelPool: per-model idle eviction timeouts: \(described)")
+        }
+        for entry in idleOverrides.malformed {
+            NSLog("SwamaKit.ModelPool: ignoring malformed per-model idle timeout entry '\(entry)' (expected model=seconds)")
+        }
         // Cache limit and memory management timer are both deferred: the former until MLX is
         // genuinely about to be used (see `ensureCacheLimitConfigured()`), the latter until
         // first model access (see `ensureMemoryManagementStarted()`). Neither may run here --
@@ -201,13 +212,15 @@ public actor ModelPool {
         loadOverrides: ModelPoolLoadOverrides? = nil,
         tokenizerCache: TokenizerCache = .shared,
         tokenizerCacheOwner: TokenizerCacheOwner = .init(),
-        maxIdleTime: TimeInterval = TimeInterval(ModelIdleTimeoutConfig.defaultSeconds)
+        maxIdleTime: TimeInterval = TimeInterval(ModelIdleTimeoutConfig.defaultSeconds),
+        modelMaxIdleTimes: [String: TimeInterval] = [:]
     ) {
         self.memoryHooks = memoryHooks
         self.loadOverrides = loadOverrides
         self.tokenizerCache = tokenizerCache
         self.tokenizerCacheOwner = tokenizerCacheOwner
         self.maxIdleTime = maxIdleTime
+        self.modelMaxIdleTimes = modelMaxIdleTimes
     }
 
     deinit {
@@ -404,6 +417,11 @@ public actor ModelPool {
     /// beats the 5-minute production default); `0` disables idle eviction entirely (see
     /// `getIdleModels()`).
     private let maxIdleTime: TimeInterval
+
+    /// Per-model idle timeouts (`SWAMA_MODEL_IDLE_TIMEOUTS` / `serve --idle-timeout-for`), keyed by
+    /// the resolved model name this pool keys its models by. A model without an entry uses
+    /// `maxIdleTime`; `0` for a model means never evict it on idle.
+    private let modelMaxIdleTimes: [String: TimeInterval]
 
     /// Interval for checking and evicting idle models (1 minute for production)
     private let memoryCheckInterval: TimeInterval = 60
@@ -1605,20 +1623,23 @@ public actor ModelPool {
         }
     }
 
-    /// Gets models that have been idle for too long. `maxIdleTime <= 0` means idle eviction is
-    /// disabled entirely (`SWAMA_MODEL_IDLE_TIMEOUT_SECONDS=0` or `--idle-timeout 0`).
+    /// Gets models that have been idle for too long. A limit of `<= 0` disables idle eviction for
+    /// that model: the global `maxIdleTime` (`SWAMA_MODEL_IDLE_TIMEOUT_SECONDS=0` or
+    /// `--idle-timeout 0`) unless the model has its own entry in `modelMaxIdleTimes`.
     private func getIdleModels() -> [(name: String, idleTime: TimeInterval)] {
-        guard maxIdleTime > 0 else {
-            return []
-        }
-        return modelUsageInfo.compactMap { modelName, usage in
+        modelUsageInfo.compactMap { modelName, usage in
             // Skip models that are currently running
             guard runningModels[modelName] == nil else {
                 return nil
             }
 
+            let limit = modelMaxIdleTimes[modelName] ?? maxIdleTime
+            guard limit > 0 else {
+                return nil
+            }
+
             let idleTime = usage.idleTime
-            if idleTime > maxIdleTime {
+            if idleTime > limit {
                 return (name: modelName, idleTime: idleTime)
             }
             return nil

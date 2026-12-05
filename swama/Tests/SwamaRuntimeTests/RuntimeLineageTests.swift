@@ -161,8 +161,10 @@ private let lineage: [LineageEntry] = [
         // legacySHA256 updated 2026-11-30: the configurable model idle timeout
         // (SWAMA_MODEL_IDLE_TIMEOUT_SECONDS / serve --idle-timeout) was added to the legacy
         // copy only. SwamaRuntime's copy is untouched, so only the legacy side moves.
+        // Updated again 2026-12-05: per-model idle timeouts (SWAMA_MODEL_IDLE_TIMEOUTS /
+        // serve --idle-timeout-for), again legacy copy only.
         path: "Model/ModelPool.swift",
-        legacySHA256: "c54c7a48b9322d5585ab6892b08157a1a03edcf1477f2ef177ce3adf45f03ca9",
+        legacySHA256: "8034106893c822128a2b9977472e0459e24d0695182071364c12190b409e5f08",
         runtimeSHA256: "e9eb9df67f27f420f10454d55eb062b761f548e49eeed26828b14dffc1c9a8b0",
         derivedSymbols: [
             "actor ModelPool",

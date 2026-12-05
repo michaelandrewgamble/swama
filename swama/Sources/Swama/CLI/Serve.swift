@@ -31,6 +31,12 @@ struct Serve: AsyncParsableCommand {
     )
     var idleTimeout: Int?
 
+    @Option(
+        name: .long,
+        help: "Per-model idle timeout as model=seconds (repeatable; the model may be an alias). Overrides --idle-timeout for that model; 0 never evicts it. Also read from SWAMA_MODEL_IDLE_TIMEOUTS (comma-separated); this flag wins for the same model."
+    )
+    var idleTimeoutFor: [String] = []
+
     @OptionGroup()
     var commonOptions: CommonRunOptions
 
@@ -38,6 +44,7 @@ struct Serve: AsyncParsableCommand {
         // Set before anything can touch `ModelPool.shared` -- its `init()` resolves the idle
         // timeout once, from this override if present else the env var else the default.
         ModelIdleTimeoutConfig.setOverride(idleTimeout)
+        ModelIdleTimeoutConfig.setModelOverrides(idleTimeoutFor)
 
         try await SwamaDiagnostics.withSession(mode: .serve) {
             // Use the ServerManager from SwamaKit to run the server in CLI mode.

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /v1/chat/completions` accepts `chat_template_kwargs` (vLLM/SGLang style), e.g.
   `{"enable_thinking": false}` to switch thinking off per request. Values must be JSON scalars;
   `enable_thinking` must be a boolean.
+- Per-model idle timeouts: `SWAMA_MODEL_IDLE_TIMEOUTS` (comma-separated `model=seconds`) and the repeatable
+  `serve --idle-timeout-for model=seconds` override the global idle timeout for individual models. `0` never
+  evicts that model; a positive value applies even when the global timeout is `0`. Names are matched after alias
+  resolution; models without an entry keep the global value. Malformed entries are logged and ignored.
 
 ## [2.5.1] - 2026-10-07
 
