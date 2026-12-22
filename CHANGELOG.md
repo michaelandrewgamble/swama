@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evicts that model; a positive value applies even when the global timeout is `0`. Names are matched after alias
   resolution; models without an entry keep the global value. Malformed entries are logged and ignored.
 
+### Fixed
+- Release builds work again with the Swift 6.4 toolchain. The speech library is now taken from a Trans-N-ai fork of
+  mlx-audio-swift 0.2.0 that turns off optimisation for two Irodori sampler functions the Swift 6.4 optimiser
+  crashes on; nothing else in the library changes.
+
 ## [2.5.1] - 2026-10-07
 
 ### Fixed

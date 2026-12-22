@@ -1,5 +1,5 @@
 {
-  "originHash" : "6e707041f9258bb2b84b896302b6534a6269345b34d57d4b4c51e8aa02b23082",
+  "originHash" : "872327fb42c12b0a2dd5e3cbb29f3bc1458c7b5135215c410c6f8b9bb4b87066",
   "pins" : [
     {
       "identity" : "eventsource",
@@ -13,9 +13,9 @@
     {
       "identity" : "mlx-audio-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Blaizzy/mlx-audio-swift.git",
+      "location" : "https://github.com/Trans-N-ai/mlx-audio-swift.git",
       "state" : {
-        "revision" : "cae704f53bc32a3d0b606823828fbc5bedaaf388"
+        "revision" : "d09f90b6ddef4d85998d0b22b3a4e16d2638ecf1"
       }
     },
     {
@@ -23,8 +23,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ml-explore/mlx-swift.git",
       "state" : {
-        "revision" : "0bb916c67f4b9e5c682cbe02a42c701c93ab5021",
-        "version" : "0.31.6"
+        "revision" : "7ede4fd6d05f63305c1c0ebf4f8c1909a637c574",
+        "version" : "0.33.0"
       }
     },
     {
@@ -32,7 +32,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ml-explore/mlx-swift-lm",
       "state" : {
-        "revision" : "4ffa64deea2e88ee32bd3764fc3c10ac80439514"
+        "revision" : "ca661dc6885f8603e911746838b60d312439a368",
+        "version" : "3.33.0"
       }
     },
     {
@@ -150,6 +151,15 @@
       "state" : {
         "revision" : "8b4a38dc994a110abaec8a400615567bd996105f",
         "version" : "0.12.0"
+      }
+    },
+    {
+      "identity" : "zstd",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/facebook/zstd.git",
+      "state" : {
+        "revision" : "f8745da6ff1ad1e7bab384bd1f9d742439278e99",
+        "version" : "1.5.7"
       }
     }
   ],

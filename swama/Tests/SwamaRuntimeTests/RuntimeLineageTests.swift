@@ -53,8 +53,8 @@ private let lineage: [LineageEntry] = [
     ),
     .init(
         path: "Model/DecisionScoring.swift",
-        legacySHA256: "ed516d6fcb03659627fe8cbd6542b13d69246c27e738d159040b84e53866a9ed",
-        runtimeSHA256: "b5a8beab5463a7226c0742987d1bd8f936b0909e10e88a3cb542b9607dfff376",
+        legacySHA256: "fee4ef2430c763925ff712766828888204447781b443eb1c32f9e45a9726edf3",
+        runtimeSHA256: "f49d9daaa68bacab62ebe22618eb87d6a3dd4f8e223bfbffbd64e0a7a5afc804",
         derivedSymbols: ["func scoreDecision", "struct DecisionLogits"]
     ),
     .init(
@@ -181,9 +181,11 @@ private let lineage: [LineageEntry] = [
         // disk (L2) checkpoint scheduling (local commits 521a29e, 38bf2d8, carried forward in
         // the upstream sync) were added to the legacy copy only. SwamaRuntime's copy is
         // untouched, so only the legacy side moves. All three derived symbols are still present.
+        // Hashes re-pinned 2026-12-21 (engine sync onto upstream/main 0f44cf6): upstream's tool and
+        // reasoning-event changes merged with the local DRY path in the legacy copy.
         path: "Model/ModelRunner.swift",
-        legacySHA256: "220fe6a313edba8b2da97fc465d0e286bcb153d86667649a257c55842cf9302d",
-        runtimeSHA256: "b2f6517948bc74de0bc6f9d3b1a28d39f4f1065e6819db77e0318e7eeb30c2cf",
+        legacySHA256: "8a3315eb8464757b9716180872424c817c3cb94ca3ed99854deaa3d1a39df3cb",
+        runtimeSHA256: "0335f3d220f07402b3386b64917b26b005301bbcd6abadc891907f007a1092d9",
         derivedSymbols: ["actor ModelRunner", "struct ChatRunResult", "func runChat"]
     ),
     // Model/PromptCacheStore.swift intentionally dropped from this lineage 2026-09-12
